@@ -32,10 +32,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: NTBBloodbath/selene-action@v1.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: --color always ./lua ./tests ./plugin
+      - name: Install Selene
+        run: |
+          mkdir -p "$RUNNER_TEMP/selene"
+          curl --fail --location --silent --show-error \
+            https://github.com/Kampfkarren/selene/releases/download/0.33.0/selene-0.33.0-linux.zip \
+            --output "$RUNNER_TEMP/selene.zip"
+          echo "713a9c35758e51ca008a00f6fdc2bdfe36504a04212f06e63013fa5a6fe41168  $RUNNER_TEMP/selene.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/selene.zip" -d "$RUNNER_TEMP/selene"
+          chmod +x "$RUNNER_TEMP/selene/selene"
+          echo "$RUNNER_TEMP/selene" >> "$GITHUB_PATH"
+      - name: Run Selene
+        run: selene --color always ./lua ./tests ./plugin
 
   tests:
     name: Run tests
