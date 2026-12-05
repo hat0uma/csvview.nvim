@@ -1,494 +1,573 @@
-local strings = require("csvview.strings")
-local nop = function() end
-local ColumnTracker = require("csvview.metrics_column")
-local Row = require("csvview.metrics_row")
+local ffi = require("ffi")
+local band = require("bit").band
+local ColumnStats = require("csvview.metrics_column")
 local RowMapper = require("csvview.metrics_row_mapper")
+local RowRef = require("csvview.metrics_row")
+local Store = require("csvview.store")
+local scheduler = require("csvview.scheduler")
+local strings = require("csvview.strings")
+local byte = string.byte
 
------------------------------------------------------------------------------
--- Metrics class
--- Coordinates row storage, column tracking, and line mapping
------------------------------------------------------------------------------
+local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
+local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
+local fields_t = ffi.typeof([[
+  struct {
+    uint32_t offset;
+    uint32_t end_offset;
+    uint32_t display_width;
+    uint8_t is_number;
+  }[?]
+]])
+local FIELD_CAPACITY = 256
 
---- @class CsvView.Metrics
---- @field private _rows CsvView.Metrics.Row[]
---- @field private _columns CsvView.ColumnTracker
---- @field private _mapper CsvView.RowMapper
---- @field private _bufnr integer
---- @field private _opts CsvView.InternalOptions
---- @field private _parser CsvView.Parser
---- @field private _current_parse { cancelled: boolean }?
-local CsvViewMetrics = {}
+---@class CsvView.MetricsBuilder: CsvView.Parser.Handler
+local Builder = {}
+Builder.__index = Builder
 
---- Create new CsvViewMetrics instance
----@param bufnr integer
----@param opts CsvView.InternalOptions
----@param parser CsvView.Parser
----@return CsvView.Metrics
-function CsvViewMetrics:new(bufnr, opts, parser)
-  self.__index = self
-
-  local obj = {}
-  obj._bufnr = bufnr
-  obj._opts = opts
-  obj._parser = parser
-  obj._rows = {}
-
-  -- Create row mapper with callbacks to access rows
-  local get_row = function(lnum)
-    return obj._rows[lnum]
-  end
-  local row_count = function()
-    return #obj._rows
-  end
-  obj._columns = ColumnTracker:new(get_row, row_count)
-  obj._mapper = RowMapper:new(get_row, row_count)
-  return setmetatable(obj, self)
+function Builder:new(metrics)
+  return setmetatable({
+    metrics = metrics,
+    fields = fields_t(FIELD_CAPACITY),
+    counts = {},
+    capacity = FIELD_CAPACITY,
+  }, self)
 end
 
---- Clear metrics
-function CsvViewMetrics:clear()
-  for _ = 1, #self._rows do
-    table.remove(self._rows)
+-- Update the buckets before replacing the underlying segments. Unchanged
+-- widths don't leave and re-enter the histogram on an ordinary content edit.
+local function update_columns(metrics, lnum, skipped, fields, offset, nf)
+  local store, stats = metrics._store, metrics._columns
+  local block, i = store:locate(lnum)
+  local line = block.lines[i]
+  local old_nf = line.nf
+  local old_base, old_skipped = line.fbase, line.skipped
+  local wide = band(line.flags, Store.HAS_WIDE) ~= 0
+  local shared = old_skipped == skipped and math.min(old_nf, nf) or 0
+  for j = 0, shared - 1 do
+    local old = Store.width(block, old_base + j, wide)
+    local new = fields[offset + j].display_width
+    if old ~= new then
+      stats:add(skipped + j + 1, new)
+      stats:remove(skipped + j + 1, old)
+    end
   end
-  self._columns:clear()
+  for j = shared, nf - 1 do
+    stats:add(skipped + j + 1, fields[offset + j].display_width)
+  end
+  for j = shared, old_nf - 1 do
+    stats:remove(old_skipped + j + 1, Store.width(block, old_base + j, wide))
+  end
 end
 
----
----Options for getting row metrics
----
+function Builder:on_comment(lnum)
+  local metrics = self.metrics
+  update_columns(metrics, lnum, 0, nil, 0, 0)
+  metrics._store:commit_line(lnum, COMMENT, 0, 0, false, nil, 0, 0)
+end
+
+function Builder:on_record_start(lnum)
+  self.first = lnum
+  self.used = 0
+end
+
+function Builder:on_field(_, lnum, line, offset, end_offset)
+  local width = end_offset - offset
+  local numeric_candidate = width > 0 and byte(line, offset + 1) <= 0x39
+  for i = offset + 1, end_offset do
+    local b = byte(line, i)
+    if b < 0x20 or b >= 0x7f then
+      width = strings.display_width(line, offset, end_offset)
+      numeric_candidate = true
+      break
+    end
+  end
+  local numeric = numeric_candidate and strings.is_number(line, offset, end_offset)
+  local used = self.used
+  if used == self.capacity then
+    self.capacity = self.capacity * 2
+    local grown = fields_t(self.capacity)
+    ffi.copy(grown, self.fields, ffi.sizeof(self.fields))
+    self.fields = grown
+  end
+  local field = self.fields[used]
+  field.offset, field.end_offset, field.display_width = offset, end_offset, width
+  field.is_number = numeric and 1 or 0
+  self.used = used + 1
+  local row = lnum - self.first
+  self.counts[row] = (self.counts[row] or 0) + 1
+end
+
+local function find_max_row(store, col, width)
+  local lnum = 1
+  for _, block in ipairs(store.blocks) do
+    for i = 0, block.n - 1 do
+      local line = block.lines[i]
+      local local_col = col - line.skipped
+      if local_col > 0 and local_col <= line.nf then
+        local wide = band(line.flags, Store.HAS_WIDE) ~= 0
+        if Store.width(block, line.fbase + local_col - 1, wide) == width then
+          return lnum
+        end
+      end
+      lnum = lnum + 1
+    end
+  end
+end
+
+-- Preserve the legacy rendering padding when a deletion makes an open quote
+-- absorb the last record at the lookahead limit.
+local function retain_open_quote_widths(metrics, first, last, terminated)
+  local deleted_through = metrics._deleted_through
+  if not deleted_through or terminated or last <= deleted_through or last ~= metrics._store.nlines then
+    return
+  end
+  if last - first ~= metrics._opts.parser.max_lookahead then
+    return
+  end
+  local store, stats = metrics._store, metrics._columns
+  local kind = store:line(last)
+  if kind ~= SINGLE then
+    return
+  end
+  local block, base, nf, wide = store:fields(last)
+  for col = 1, nf do
+    local width = Store.width(block, base + col - 1, wide)
+    if width == stats.max[col] and stats:width_count(col, width) == 1 then
+      metrics._retained_widths = metrics._retained_widths or {}
+      metrics._retained_widths[col] = width
+    end
+  end
+end
+
+function Builder:on_record_end(first, last, terminated)
+  local metrics, fields, counts = self.metrics, self.fields, self.counts
+  retain_open_quote_widths(metrics, first, last, terminated)
+  local offset, skipped = 0, 0
+  for lnum = first, last do
+    local relative = lnum - first
+    local nf = counts[relative] or 0
+    local kind, aux = SINGLE, 0
+    if first ~= last then
+      if relative == 0 then
+        kind, aux = ML_START, last - first
+      else
+        kind, aux = ML_CONT, relative
+      end
+    end
+    update_columns(metrics, lnum, skipped, fields, offset, nf)
+    metrics._store:commit_line(lnum, kind, aux, skipped, terminated, fields, offset, nf)
+    counts[relative] = nil
+    offset = offset + nf
+    skipped = skipped + math.max(nf - 1, 0)
+  end
+end
+
+---@class CsvView.Metrics
+local Metrics = {}
+Metrics.__index = Metrics
+
+function Metrics:new(bufnr, opts, parser)
+  local store = Store:new(parser:delimiter_length())
+  local obj = setmetatable({
+    _bufnr = bufnr,
+    _opts = opts,
+    _parser = parser,
+    _store = store,
+    _columns = ColumnStats:new(),
+    _mapper = RowMapper:new(store),
+    _queue = {},
+    _changed = {},
+    _callbacks = {},
+  }, self)
+  obj._builder = Builder:new(obj)
+  return obj
+end
+
+local function range_starts_before(a, b)
+  return a.s < b.s
+end
+
+-- Keep inclusive intervals sorted, clipped, and coalesced.
+local function merge_ranges(ranges, nlines)
+  table.sort(ranges, range_starts_before)
+  local n = 0
+  for _, range in ipairs(ranges) do
+    local s, e = math.max(range.s, 1), math.min(range.e, nlines)
+    if s <= e then
+      local prev = ranges[n]
+      if prev and prev.e + 1 >= s then
+        prev.e = math.max(prev.e, e)
+      else
+        n = n + 1
+        range.s, range.e = s, e
+        ranges[n] = range
+      end
+    end
+  end
+  for i = n + 1, #ranges do
+    ranges[i] = nil
+  end
+end
+
+local function add_callback(metrics, on_end)
+  if on_end then
+    local callbacks = metrics._callbacks
+    callbacks[#callbacks + 1] = on_end
+  end
+end
+
+function Metrics:_wake()
+  if not self._job then
+    self._job = scheduler.run(self, { granularity = self._opts.parser.async_chunksize, defer = true })
+  end
+  self._job:wake()
+end
+
+function Metrics:compute_buffer(on_end)
+  if self._disposed then
+    return
+  end
+  self._parser:invalidate_cache()
+  local nlines = self._parser:line_count()
+  if not self._version_before then
+    self._version_before, self._retained_before = self:layout_version(), self._retained_widths
+  end
+  self._deleted_through, self._retained_widths = nil, nil
+  self._store:reset(nlines)
+  self._columns:reset()
+  self._builder.counts = {}
+  self._queue = nlines > 0 and { { s = 1, e = nlines } } or {}
+  self._changed = {}
+  self._bulk = true
+  add_callback(self, on_end)
+  if (nlines - 1) / self._opts.parser.async_chunksize > 1000 and not self._started_at then
+    self._started_at = vim.uv.hrtime()
+    vim.notify("csvview: parsing buffer, please wait...")
+  end
+  self:_wake()
+end
+
+-- Within an already dirty interval record offsets may still describe the
+-- pre-splice buffer. Its boundaries cover that whole affected record.
+function Metrics:_record_range_before_edit(lnum)
+  for _, interval in ipairs(self._queue) do
+    if lnum < interval.s then
+      break
+    end
+    if lnum <= interval.e then
+      return interval.s, interval.e
+    end
+  end
+  return self._store:record_range(lnum)
+end
+
+local function is_boundary(store, lnum)
+  local kind, _, _, _, flags = store:line(lnum)
+  return not kind or (kind ~= ML_CONT and band(flags, PLACEHOLDER) == 0)
+end
+
+function Metrics:update(first, prev_last, last, on_end)
+  if self._disposed then
+    return
+  end
+  if self._store.nlines == 0 then
+    return self:compute_buffer(on_end)
+  end
+  local store, queue = self._store, self._queue
+  if not self._version_before then
+    self._version_before, self._retained_before = self:layout_version(), self._retained_widths
+  end
+  self._parser:invalidate_cache()
+
+  local old_n = store.nlines
+  local delta = last - prev_last
+  local s, e = first + 1, math.max(last, first + 1)
+  if old_n > 0 then
+    s = self:_record_range_before_edit(math.min(first + 1, old_n))
+    local _, old_end = self:_record_range_before_edit(math.min(math.max(first + 1, prev_last), old_n))
+    e = math.max(e, old_end + delta)
+  end
+  local comments = self._opts.parser.comment_lines
+  if comments and first < comments + math.max(delta, 0) then
+    e = math.max(e, comments + math.max(delta, 0))
+  end
+
+  self._deleted_through = delta < 0 and last or nil
+  self._retained_widths = nil
+  if delta > 0 then
+    store:insert_placeholders(prev_last + 1, delta)
+  elseif delta < 0 then
+    for lnum = last + 1, prev_last do
+      update_columns(self, lnum, 0, nil, 0, 0)
+    end
+    store:remove(last + 1, -delta)
+  end
+  -- Deleting every line can report an empty replacement even though Neovim
+  -- keeps one physical, empty line in the buffer.
+  if store.nlines == 0 and self._parser:line_count() == 1 then
+    store:insert_placeholders(1, 1)
+  end
+  -- The collapse line or comment boundary may fall inside an old record.
+  -- Include its tail so later edits never follow offsets through dirty lines.
+  while store:line(e + 1) == ML_CONT do
+    e = e + 1
+  end
+
+  local changed = self._changed
+  local active = queue[1]
+  if active and active.orig_s and active.s > active.orig_s then
+    changed[#changed + 1] = { s = active.orig_s, e = active.s - 1 }
+    active.orig_s = nil
+  end
+  -- Preserve the already-committed portions on either side of the splice.
+  for i = #changed, 1, -1 do
+    local range = changed[i]
+    if range.s > prev_last then
+      range.s, range.e = range.s + delta, range.e + delta
+    elseif range.e > first then
+      if range.e > prev_last then
+        changed[#changed + 1] = { s = last + 1, e = range.e + delta }
+      end
+      range.e = first
+    end
+  end
+  merge_ranges(changed, store.nlines)
+
+  local pending = {}
+  for _, range in ipairs(queue) do
+    if range.e <= first then
+      pending[#pending + 1] = range
+    elseif range.s > prev_last then
+      range.s, range.e = range.s + delta, range.e + delta
+      pending[#pending + 1] = range
+    else
+      s = math.min(s, range.s)
+      e = math.max(e, range.e > prev_last and range.e + delta or last)
+    end
+  end
+  pending[#pending + 1] = { s = s, e = e }
+  merge_ranges(pending, store.nlines)
+  self._queue = pending
+  add_callback(self, on_end)
+  self:_wake()
+end
+
+function Metrics:step(units)
+  local queue, store = self._queue, self._store
+  local parser, builder = self._parser, self._builder
+  local remaining = math.max(1, units)
+  while queue[1] and remaining > 0 do
+    local q = queue[1]
+    local start = q.s
+    q.orig_s = q.orig_s or start
+    local chunk_end = math.min(start + remaining - 1, q.e)
+    local next_line = start
+    while next_line <= chunk_end do
+      next_line = parser:parse_record(next_line, builder) + 1
+    end
+    q.s = next_line
+    remaining = remaining - (next_line - start)
+
+    -- A record can consume the start of several later dirty intervals.
+    while queue[2] and queue[2].s <= next_line do
+      q.e = math.max(q.e, queue[2].e)
+      table.remove(queue, 2)
+    end
+    if next_line > q.e then
+      if is_boundary(store, next_line) then
+        self._changed[#self._changed + 1] = { s = q.orig_s, e = next_line - 1 }
+        table.remove(queue, 1)
+      else
+        -- If the new record split an old one, cover the remaining stale
+        -- continuations before yielding. A later edit can then restart at q.s.
+        q.e = next_line
+        while not is_boundary(store, q.e + 1) do
+          q.e = q.e + 1
+        end
+        while queue[2] and queue[2].s <= q.e + 1 do
+          q.e = math.max(q.e, queue[2].e)
+          table.remove(queue, 2)
+        end
+      end
+    end
+  end
+  return #queue == 0
+end
+
+function Metrics:finish(err)
+  self._parser:invalidate_cache()
+  if self._bulk and not err then
+    self._store:shrink_to_fit()
+  end
+  if self._builder and self._builder.capacity > FIELD_CAPACITY then
+    self._builder.fields = fields_t(FIELD_CAPACITY)
+    self._builder.capacity = FIELD_CAPACITY
+  end
+  local callbacks, changed, started_at = self._callbacks, self._changed, self._started_at
+  merge_ranges(changed, self._store.nlines)
+  local widths_changed = self._version_before ~= self:layout_version()
+    or not vim.deep_equal(self._retained_before, self._retained_widths)
+  local flags = { widths_changed = widths_changed, changed = changed }
+  self._retained_before = nil
+  self._queue, self._callbacks, self._changed = {}, {}, {}
+  self._version_before, self._bulk, self._deleted_through, self._started_at = nil, nil, nil, nil
+  local callback_error
+  for _, callback in ipairs(callbacks) do
+    local ok, failure = pcall(callback, err, flags)
+    if not ok then
+      callback_error = callback_error or failure
+    end
+  end
+  if not err and started_at then
+    vim.notify(string.format("csvview: parsing buffer done in %d[ms]", (vim.uv.hrtime() - started_at) / 1e6))
+  end
+  if callback_error then
+    error(callback_error)
+  end
+end
+
+function Metrics:flush()
+  if self._job then
+    self._job:flush()
+  end
+end
+
+function Metrics:is_dirty()
+  return #self._queue > 0 or (self._job ~= nil and not self._job:is_idle())
+end
+
+--- Clear computed metrics and cancel pending work while keeping the instance reusable.
+function Metrics:clear()
+  if not self._parser then
+    return
+  end
+  self._store:reset()
+  self._columns:reset()
+  self._retained_widths = nil
+  self._builder.counts = {}
+  if self._job and not self._job:is_idle() then
+    self._job:cancel()
+  else
+    self._parser:invalidate_cache()
+    self._queue, self._callbacks, self._changed = {}, {}, {}
+  end
+end
+
+function Metrics:dispose()
+  if self._disposed then
+    return
+  end
+  self._disposed = true
+  self:clear()
+  self._parser, self._job, self._builder = nil, nil, nil
+end
+
 ---@class CsvView.Metrics.RowGetOpts
----
----1-indexed line number. `lnum` is used when `row_idx` is not specified.
----TODO: Currently, `lnum` is same as `row_idx` because multi-line fields are not supported.
 ---@field lnum integer?
----
----1-indexed csv row index. `row_idx` is used when `lnum` is not specified.
 ---@field row_idx integer?
----
 
---- Get row metrics
 ---@param opts CsvView.Metrics.RowGetOpts
 ---@return CsvView.Metrics.Row?
-function CsvViewMetrics:row(opts)
+function Metrics:row(opts)
   assert(opts, "opts is required")
   assert(opts.lnum or opts.row_idx, "opts.lnum or opts.row_idx is required")
   assert(not (opts.lnum and opts.row_idx), "opts.lnum and opts.row_idx are mutually exclusive")
-
   if opts.lnum then
-    return self._rows[opts.lnum]
+    if self._store:locate(opts.lnum) then
+      return RowRef:new(self._store, opts.lnum)
+    end
   else
     return self._mapper:get_row_by_row_idx(opts.row_idx)
   end
 end
 
---- Get the number of rows
----@return integer
-function CsvViewMetrics:row_count()
-  return #self._rows
+function Metrics:row_count()
+  return self._store.nlines
 end
 
---- Get column metrics
----@param col_idx 1-indexed column index
+function Metrics:line_info(lnum)
+  local kind, nf, skipped, aux, flags = self._store:line(lnum)
+  if kind then
+    return kind, nf, skipped, band(flags, TERMINATED) ~= 0, aux
+  end
+end
+
+function Metrics:field_bounds(lnum, i)
+  return self._store:field(lnum, i)
+end
+
+function Metrics:column_width(col)
+  return self._columns.max[col]
+end
+
+function Metrics:layout_version()
+  return self._columns.version
+end
+
+---@class CsvView.Metrics.Column
+---@field max_width integer
+---@field max_row integer
+---@field dirty boolean
+
+local column_mt = {
+  __index = function(column, key)
+    if key == "max_row" then
+      return find_max_row(column.store, column.index, column.max_width)
+    end
+  end,
+}
+
 ---@return CsvView.Metrics.Column?
-function CsvViewMetrics:column(col_idx)
-  return self._columns:get(col_idx)
-end
-
---- Compute metrics for the entire buffer
----@param on_end fun(err:string|nil)? callback for when the update is complete
-function CsvViewMetrics:compute_buffer(on_end)
-  on_end = on_end or nop
-  self:_compute_metrics(nil, nil, on_end)
-end
-
---- Update metrics for specified range
----
---- Metrics are optimized to recalculate only the changed range.
---- However, the entire column is recalculated in the following cases.
----   (1) If the line recorded as the maximum width of the column is deleted.
----       See: [MAX_ROW_DELETION] (in ColumnTracker:mark_dirty_on_row_delete)
----   (2) If a field was deleted and it was the maximum width in its column.
----       See: [MAX_FIELD_DELETION] (in ColumnTracker:mark_dirty_on_field_decrease)
----   (3) If the maximum width has shrunk.
----       See: [SHRINK_WIDTH] (in ColumnTracker:update_width)
----
----@param first integer first line number
----@param prev_last integer previous last line
----@param last integer current last line
----@param on_end fun(err:string|nil)? callback for when the update is complete
-function CsvViewMetrics:update(first, prev_last, last, on_end)
-  on_end = on_end or nop
-
-  if self._current_parse then
-    self._current_parse.cancelled = true
+function Metrics:column(col)
+  local width = self:column_width(col)
+  if width == nil then
+    return nil
   end
-  self._current_parse = { cancelled = false }
-
-  -- Get the range of affected lines
-  local start_reparse, end_reparse = self:_calculate_reparse_range(first, prev_last, last)
-
-  local delta = last - prev_last
-  if delta > 0 then
-    self:_add_row_placeholders(prev_last + 1, delta)
-  elseif delta < 0 then
-    self:_remove_rows(last + 1, math.abs(delta))
-    self:_mark_recalculation_on_delete(prev_last, last)
+  local stats = self._columns
+  local facade = stats.views[col]
+  if not facade then
+    facade = setmetatable({ max_width = width, dirty = false, store = self._store, index = col }, column_mt)
+    stats.views[col] = facade
   end
-
-  -- update metrics
-  self:_compute_metrics(start_reparse, end_reparse, on_end)
+  return facade
 end
 
---- Calculate the range of logical CSV rows for the changed lines
----@param first integer first line number
----@param prev_last integer previous last line
----@param last integer current last line
----@return integer start_reparse start line number of the range to reparse
----@return integer end_reparse end line number of the range to reparse
-function CsvViewMetrics:_calculate_reparse_range(first, prev_last, last)
-  -- Calculate the range of logical CSV rows for the changed lines
-  local start_reparse, end_reparse --- @type integer, integer
-  if (first + 1) <= #self._rows then
-    -- if adding a new row before the last row
-    local field_start_lnum, field_end_lnum = self._mapper:get_logical_row_range(first + 1)
-    start_reparse = field_start_lnum
-    end_reparse = math.max(field_end_lnum, last)
-  elseif first ~= 0 and first <= #self._rows then
-    -- if adding a new row at the end of the last row
-    local field_start_lnum, field_end_lnum = self._mapper:get_logical_row_range(first)
-    start_reparse = field_start_lnum
-    end_reparse = math.max(field_end_lnum, last)
-  else
-    start_reparse = first
-    end_reparse = last
-  end
-
-  -- Extend the range to include the affected lines
-  local row_delta = last - prev_last
-  if row_delta > 0 then
-    -- If rows were added, extend the end of the reparse range
-    end_reparse = end_reparse + row_delta
-  end
-
-  -- Ensure the range is within bounds
-  end_reparse = math.min(end_reparse, vim.api.nvim_buf_line_count(self._bufnr))
-  return start_reparse, end_reparse
+function Metrics:retained_widths()
+  return self._retained_widths
 end
 
------------------------------------------------------------------------------
--- MetricsBuilder: parser event handler that builds rows and column metrics
---
--- NOTE: This is implemented as an object with methods rather than closures.
--- LuaJIT specializes traces to the closure objects being called, so closures recreated for every parse
--- would invalidate the traces compiled during the first parse. See also the note in parser.lua.
------------------------------------------------------------------------------
-
---- @class CsvView.MetricsBuilder: CsvView.Parser.RecordsHandler
---- @field private _metrics CsvView.Metrics
---- @field private _field_buffer CsvView.FieldBuffer
---- @field private _line_field_counts integer[]
---- @field private _record_start_lnum integer
---- @field private _on_end fun(err:string|nil)
-local MetricsBuilder = {}
-MetricsBuilder.__index = MetricsBuilder
-
--- MetricsBuilder is a part of CsvView.Metrics and accesses its private members.
----@diagnostic disable: invisible
-
----@param metrics CsvView.Metrics
----@param on_end fun(err:string|nil)
----@return CsvView.MetricsBuilder
-function MetricsBuilder:new(metrics, on_end)
-  local obj = setmetatable({}, self)
-  obj._metrics = metrics
-  obj._field_buffer = Row.FieldBuffer:new()
-  obj._line_field_counts = {}
-  obj._record_start_lnum = 0
-  obj._on_end = on_end
-  return obj
-end
-
----@param lnum integer
-function MetricsBuilder:on_comment(lnum)
-  local metrics = self._metrics
-  local prev_row = metrics._rows[lnum]
-  local row = Row.new_comment()
-  metrics._rows[lnum] = row
-  metrics:_mark_recalculation_on_decrease_fields(lnum, prev_row, row)
-end
-
----@param lnum integer
-function MetricsBuilder:on_record_start(lnum)
-  -- clear record state
-  self._record_start_lnum = lnum
-  self._field_buffer:reset()
-  local line_field_counts = self._line_field_counts
-  for k in pairs(line_field_counts) do
-    line_field_counts[k] = nil
-  end
-end
-
----@param lnum integer
----@param line string
----@param offset integer
----@param endpos integer
-function MetricsBuilder:on_field(_, lnum, line, offset, endpos)
-  local len = endpos - offset -- endpos is 1-based end position, offset is 0-based start
-  local display_width = strings.display_width(line, offset, endpos)
-  local is_number = strings.is_number(line, offset, endpos)
-  self._field_buffer:add(offset, len, display_width, is_number)
-
-  -- field count per lines
-  local line_field_counts = self._line_field_counts
-  local rel_idx = lnum - self._record_start_lnum
-  line_field_counts[rel_idx] = (line_field_counts[rel_idx] or 0) + 1
-end
-
----@param record_start integer
----@param record_end integer
----@param terminated boolean
----@return integer? new_endlnum
-function MetricsBuilder:on_record_end(record_start, record_end, terminated)
-  local metrics = self._metrics
-  local field_buffer = self._field_buffer
-  local line_field_counts = self._line_field_counts
-  local new_endlnum = nil
-  local is_multiline = record_start ~= record_end
-  local current_skipped = 0
-
-  -- Track buffer offset as we consume fields for each row
-  local current_buffer_offset = 0
-  for lnum = record_start, record_end do
-    local prev_row = metrics._rows[lnum]
-
-    local rel_idx = lnum - record_start
-    local field_count = line_field_counts[rel_idx] or 0
-    local skipped_ncol = current_skipped
-
-    -- Create appropriate row type
-    local new_row --- @type CsvView.Metrics.Row
-    if not is_multiline then
-      new_row = Row.new_singleline(field_count)
-    elseif lnum == record_start then
-      local endloffset = record_end - record_start
-      new_row = Row.new_multiline_start(field_count, endloffset, terminated)
-    else
-      local start_loffset = lnum - record_start
-      local end_loffset = record_end - lnum
-      new_row = Row.new_multiline_continuation(field_count, start_loffset, end_loffset, skipped_ncol, terminated)
-    end
-
-    -- Copy fields from buffer to row
-    field_buffer:copy_to_row(new_row, current_buffer_offset, field_count)
-    current_buffer_offset = current_buffer_offset + field_count
-
-    -- update skipped count
-    if field_count > 0 then
-      current_skipped = current_skipped + (field_count - 1)
-    end
-
-    metrics._rows[lnum] = new_row
-    if prev_row and prev_row.type == "multiline_start" and new_row.type == "multiline_continuation" then
-      -- If the structure of the multi-line field is broken, it affects all subsequent rows,
-      -- so all rows need to be recalculated.
-      new_endlnum = vim.api.nvim_buf_line_count(metrics._bufnr) - 1
-    end
-
-    metrics:_mark_recalculation_on_decrease_fields(lnum, prev_row, new_row)
-    metrics:_update_column_metrics_for_row(lnum)
-  end
-
-  return new_endlnum
-end
-
----@param err string?
-function MetricsBuilder:on_end(err)
-  if err then
-    self._on_end(err)
-    return
-  end
-
-  -- Recalculate dirty columns
-  self._metrics._columns:recalculate_dirty()
-  self._on_end()
-end
-
----@diagnostic enable: invisible
-
---- Compute metrics
----@param startlnum integer? if present, compute only specified range
----@param endlnum integer? if present, compute only specified range
----@param on_end fun(err:string|nil) callback for when the update is complete
-function CsvViewMetrics:_compute_metrics(startlnum, endlnum, on_end)
-  local builder = MetricsBuilder:new(self, on_end)
-  self._parser:parse_records(self._opts.parser.async_chunksize, builder, startlnum, endlnum, self._current_parse)
-end
-
---- Mark column for recalculation on delete
----@param prev_last integer
----@param last integer
-function CsvViewMetrics:_mark_recalculation_on_delete(prev_last, last)
-  -- [MAX_ROW_DELETION]
-  -- If the deleted line was the maximum line of the column, it is recalculated.
-  -- e.g.
-  -- before:
-  --    123456,12,12 <- delete this line
-  --    123,123,123
-  -- after:
-  --    123,123,123
-  --
-  -- -> prev_last = 1, last = 0
-  -- In this case, the column metrics for the first column need to be recalculated.
-  for col_idx, column in self._columns:iter() do
-    if column.max_row > last and column.max_row <= prev_last then
-      self._columns:mark_dirty(col_idx)
-    end
-  end
-end
-
---- Mark column for recalculation on decrease fields
----@param row_idx integer
----@param prev_row CsvView.Metrics.Row | nil
----@param curr_row CsvView.Metrics.Row
-function CsvViewMetrics:_mark_recalculation_on_decrease_fields(row_idx, prev_row, curr_row)
-  -- [MAX_FIELD_DELETION]
-  -- If a field is deleted and it was the maximum width in its column, mark the column for recalculation.
-  -- e.g.
-  -- before:
-  --    123456,123456,123456
-  --    123,123,123
-  -- after:
-  --    123456,123456
-  --    123,123,123
-  --
-  -- In this case, the column metrics for the third column need to be recalculated.
-  if not prev_row then
-    return
-  end
-
-  local col_offset = prev_row:col_offset()
-  for col_idx = col_offset + 1, col_offset + prev_row:field_count() do
-    -- Check if the column exists and if the current row was the maximum width row for this column.
-    local column = self._columns:get(col_idx)
-    if column and column.max_row == row_idx then
-      local current_field = curr_row:field(col_idx)
-      if not current_field then
-        self._columns:mark_dirty(col_idx)
-      end
-    end
-  end
-end
-
---- Adjust column metrics for the specified row
----@param row_idx integer row index
-function CsvViewMetrics:_update_column_metrics_for_row(row_idx)
-  local row = self._rows[row_idx]
-
-  -- Update column metrics
-  -- [SHRINK_WIDTH] is handled in ColumnTracker:update_width
-  -- If the max width shrinks, the column is marked for recalculation.
-  local col_offset = row:col_offset()
-  for col_idx = col_offset + 1, col_offset + row:field_count() do
-    local field = row:field(col_idx) ---@cast field -nil
-    self._columns:update_width(col_idx, row_idx, field.display_width)
-  end
-end
-
---- Add row placeholders
----@param start integer
----@param num integer
-function CsvViewMetrics:_add_row_placeholders(start, num)
-  --
-  -- This function is equivalent to the following code, but is more efficient when editing large buffers.
-  --
-  -- for i = 1, num do
-  --   table.insert( self.rows, start, <placeholder> )
-  -- end
-  --
-
-  local len = #self._rows
-  for i = len, start, -1 do
-    self._rows[i + num] = self._rows[i]
-  end
-  for i = start, start + num - 1 do
-    self._rows[i] = Row.new_singleline(0)
-  end
-end
-
---- Remove rows
----@param start integer
----@param num integer
-function CsvViewMetrics:_remove_rows(start, num)
-  --
-  -- This function is equivalent to the following code, but is more efficient when editing large buffers.
-  --
-  -- for i = 1, num do
-  --   table.remove( self.rows, start )
-  -- end
-  --
-
-  local len = #self._rows
-  for i = start, len do
-    self._rows[i] = self._rows[i + num]
-    self._rows[i + num] = nil
-  end
-end
-
---- Find the start of the logical row containing the given physical line number
----@param lnum integer physical line number
----@return integer logical_start_lnum, integer logical_end_lnum
-function CsvViewMetrics:get_logical_row_range(lnum)
+function Metrics:get_logical_row_range(lnum)
   return self._mapper:get_logical_row_range(lnum)
 end
 
---- Get logical row number from physical line number
----@param physical_lnum integer Physical line number (1-based)
----@return integer? logical_row_num Logical row number (1-based)
-function CsvViewMetrics:get_logical_row_idx(physical_lnum)
-  return self._mapper:physical_to_logical(physical_lnum)
+function Metrics:get_logical_row_idx(lnum)
+  return self._mapper:physical_to_logical(lnum)
 end
 
---- Get the physical line number for a logical row number
----@param logical_row_num integer Logical row number (1-based)
----@return integer? physical_lnum Physical line number (1-based)
-function CsvViewMetrics:get_physical_line_number(logical_row_num)
-  return self._mapper:logical_to_physical(logical_row_num)
+function Metrics:get_physical_line_number(row_idx)
+  return self._mapper:logical_to_physical(row_idx)
 end
 
---- Get field ranges for a logical row containing the given physical line number.
----@param opts { lnum?: integer, row_idx?:integer } specify either `lnum` or `row_idx`
----@return CsvView.Metrics.LogicalFieldRange[] ranges List of logical field ranges for the row
-function CsvViewMetrics:get_logical_row_fields(opts)
-  local lnum = opts.lnum or self._mapper:logical_to_physical(opts.row_idx)
+function Metrics:get_logical_row_fields(opts)
+  local lnum = opts.lnum or self:get_physical_line_number(opts.row_idx)
   if not lnum then
     error(string.format("Invalid lnum or row_idx: lnum=%s, row_idx=%s", opts.lnum, opts.row_idx))
   end
   return self._mapper:get_logical_row_fields(lnum)
 end
 
---- Get the logical field range for a given line number and byte offset.
----@param lnum integer Line number (1-based)
----@param offset integer Byte offset within the line
----@return integer col_idx Column index of the field containing the byte offset
----@return CsvView.Metrics.LogicalFieldRange range Logical field range for the given line and offset
-function CsvViewMetrics:get_logical_field_by_offet(lnum, offset)
+function Metrics:get_logical_field_by_offet(lnum, offset)
   return self._mapper:get_logical_field_by_offset(lnum, offset)
 end
 
---- Get column count
----@return integer column_count
-function CsvViewMetrics:column_count()
-  return self._columns:count()
+Metrics.get_logical_field_by_offset = Metrics.get_logical_field_by_offet
+
+function Metrics:column_count()
+  return self._columns.ncols
 end
 
---- Get logical row count
----@return integer logical_row_count
-function CsvViewMetrics:row_count_logical()
-  if #self._rows > 0 then
-    return self._mapper:physical_to_logical(#self._rows) or 0
-  else
-    return 0
-  end
+function Metrics:row_count_logical()
+  return self._store.nlines - self._store.ncont
 end
 
-return CsvViewMetrics
+return Metrics
