@@ -20,10 +20,10 @@ end
 
 --- Get the border characters for the sticky header window.
 ---@param opts CsvView.InternalOptions
----@return (string| { [1]:string, [2]:string })[]?
+---@return string|(string| { [1]:string, [2]:string })[]
 local function get_sticky_header_border(opts)
   if not opts.view.sticky_header.separator then
-    return nil
+    return win_overlay.default_border()
   end
 
   local separator = { opts.view.sticky_header.separator, "CsvViewStickyHeaderSeparator" }
@@ -48,28 +48,17 @@ local function show_sticky_header(winid, view)
     row = 0,
     col = 0,
     focusable = false,
-    style = "minimal",
     border = get_sticky_header_border(view.opts),
   }
 
   -- Create window for sticky header, if not exists.
-  local sticky_header_winid = M._sticky_header_wins[winid]
-  if not sticky_header_winid or not vim.api.nvim_win_is_valid(sticky_header_winid) then
-    win_opts.noautocmd = true
-    sticky_header_winid = vim.api.nvim_open_win(view.bufnr, false, win_opts)
-    M._sticky_header_wins[winid] = sticky_header_winid
-  else
-    vim.api.nvim_win_set_config(sticky_header_winid, win_opts)
-    if vim.api.nvim_win_get_buf(sticky_header_winid) ~= view.bufnr then
-      vim.api.nvim_win_set_buf(sticky_header_winid, view.bufnr)
-    end
+  local sticky_header_winid, reset = win_overlay.configure(M._sticky_header_wins[winid], view.bufnr, win_opts)
+  M._sticky_header_wins[winid] = sticky_header_winid
+  if reset then
+    vim.w[sticky_header_winid].csvview_sticky_header_win = true
   end
 
-  -- Mark as sticky header window
-  vim.w[sticky_header_winid].csvview_sticky_header_win = true
-
-  -- Set window options
-  win_overlay.setup_overlay_win_options(sticky_header_winid, winid)
+  win_overlay.update_header_options(sticky_header_winid, winid)
 end
 
 --- Determine if the sticky header should be shown.
@@ -114,16 +103,7 @@ function M.close_header_win_for(winid)
   end
 
   M._sticky_header_wins[winid] = nil
-  if not vim.api.nvim_win_is_valid(header_win) then
-    return
-  end
-
-  -- Close (use vim.schedule to avoid issues when called during BufUnload)
-  vim.schedule(function()
-    if vim.api.nvim_win_is_valid(header_win) then
-      pcall(vim.api.nvim_win_close, header_win, true)
-    end
-  end)
+  win_overlay.close(header_win)
 end
 
 --- statuscolumn function for the sticky header window.

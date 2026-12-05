@@ -1,6 +1,58 @@
 --- Helpers shared by the floating windows that overlay a csvview window
 --- (`sticky_header`, `sticky_columns`).
 local M = {}
+local api = vim.api
+local state = {}
+local gutter_options = { "relativenumber", "signcolumn", "foldcolumn", "numberwidth" }
+local has_winborder = vim.fn.exists("+winborder") == 1
+
+function M.default_border()
+  local border = has_winborder and vim.go.winborder
+  return border and border ~= "" and border or "none"
+end
+
+--- Open an overlay or apply changes to its geometry and buffer.
+function M.configure(winid, bufnr, config)
+  local previous = winid and state[winid]
+  local reset
+  if not winid or not api.nvim_win_is_valid(winid) then
+    if winid then
+      state[winid] = nil
+    end
+    winid = api.nvim_open_win(bufnr, false, vim.tbl_extend("force", config, { noautocmd = true, style = "minimal" }))
+    reset = true
+  else
+    if not previous or not vim.deep_equal(previous.config, config) then
+      api.nvim_win_set_config(winid, config)
+    end
+    if api.nvim_win_get_buf(winid) ~= bufnr then
+      api.nvim_win_set_buf(winid, bufnr)
+      reset = true
+    end
+  end
+  if reset or not previous then
+    previous = {}
+    state[winid] = previous
+  end
+  previous.config = config
+  return winid, reset
+end
+
+function M.close(winid)
+  state[winid] = nil
+  if api.nvim_win_is_valid(winid) then
+    -- A buffer unload can close an overlay while closing another window.
+    vim.schedule(function()
+      if api.nvim_win_is_valid(winid) then
+        pcall(api.nvim_win_close, winid, true)
+      end
+    end)
+  end
+end
+
+function M.forget(winid)
+  state[winid] = nil
+end
 
 --- Get the 'statuscolumn' option of the window, or the default value if it is empty.
 ---@param winid integer window ID
@@ -103,12 +155,41 @@ function M.setup_overlay_win_options(overlay_winid, winid)
   vim.api.nvim_set_option_value("winhighlight", "NormalFloat:Normal", opts)
 
   -- Copy window options from the main window to the overlay window
-  M.copy_win_options({
-    "relativenumber",
-    "signcolumn",
-    "foldcolumn",
-    "numberwidth",
-  }, winid, overlay_winid)
+  M.copy_win_options(gutter_options, winid, overlay_winid)
+end
+
+function M.update_header_options(overlay, parent)
+  local previous = state[overlay]
+  local opts = { win = parent, scope = "local" }
+  local changed = previous.gutter == nil
+  local gutter = previous.gutter or {}
+  for i, name in ipairs(gutter_options) do
+    local value = api.nvim_get_option_value(name, opts)
+    if gutter[i] ~= value then
+      gutter[i] = value
+      changed = true
+    end
+  end
+  if changed then
+    M.setup_overlay_win_options(overlay, parent)
+    previous.gutter = gutter
+  end
+end
+
+function M.update_column_options(overlay, view)
+  local previous = state[overlay]
+  if not previous.display_mode then
+    local opts = { win = overlay, scope = "local" }
+    api.nvim_set_option_value("statuscolumn", "", opts)
+    api.nvim_set_option_value("signcolumn", "no", opts)
+    api.nvim_set_option_value("foldcolumn", "0", opts)
+    api.nvim_set_option_value("winhighlight", "NormalFloat:Normal", opts)
+  end
+  local display_mode = view.opts.view.display_mode
+  if previous.display_mode ~= display_mode then
+    view:setup_window(overlay)
+    previous.display_mode = display_mode
+  end
 end
 
 --- Get the CsvView.View displayed in the window, if any.

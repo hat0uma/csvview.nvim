@@ -4,6 +4,7 @@ local CsvView = require("csvview.view").View
 local sticky_columns = require("csvview.sticky_columns")
 local sticky_header = require("csvview.sticky_header")
 local views = require("csvview.view")
+local win_overlay = require("csvview.win_overlay")
 
 local CsvViewMetrics = require("csvview.metrics")
 local CsvViewParser = require("csvview.parser")
@@ -12,6 +13,7 @@ local keymap = require("csvview.keymap")
 local util = require("csvview.util")
 
 M._setup_done = false
+local pending_attach = {}
 
 --- check if csv table view is enabled
 ---@param bufnr integer
@@ -67,6 +69,9 @@ function M.enable(bufnr, opts)
   if attached then
     return reapply(bufnr, attached, opts or {})
   end
+  if pending_attach[bufnr] then
+    pending_attach[bufnr]()
+  end
 
   opts = config.get(opts) ---@diagnostic disable-line: cast-local-type
 
@@ -101,14 +106,65 @@ function M.enable(bufnr, opts)
   local metrics = CsvViewMetrics:new(bufnr, opts, parser)
   local view = CsvView:new(bufnr, metrics, opts, header_lnum, function() -- on detach
     on_detach()
-  end)
+  end, delimiter)
+  local cancel_attach
+  local update_pending = false
+  local min_edit_first
+  local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
+  local deferred_first, deferred_last
+
+  local function resume_view()
+    view:unlock()
+    if not vim.b[bufnr].csvview_refresh_requested and vim.api.nvim_win_get_buf(0) == bufnr then
+      view:render_window(vim.api.nvim_get_current_win(), vim.fn.line("w0"), vim.fn.line("w$"))
+    end
+  end
+
+  local function on_update_end(err, flags)
+    update_pending = false
+    local edited_from = min_edit_first
+    min_edit_first = nil
+    if err == "cancelled" then
+      return
+    elseif err then
+      vim.notify("csvview: failed to update metrics: " .. err, vim.log.levels.ERROR)
+      M.disable(bufnr)
+      return
+    end
+
+    if flags.widths_changed or (view.header_lnum and edited_from < view.header_lnum) then
+      vim.b[bufnr].csvview_refresh_requested = true
+    else
+      for _, range in ipairs(flags.changed) do
+        if deferred_first then
+          deferred_first = math.min(deferred_first, range.s)
+          deferred_last = math.max(deferred_last, range.e)
+        else
+          view:invalidate_range(range.s, range.e)
+        end
+      end
+    end
+    if not deferred_first then
+      resume_view()
+    end
+  end
 
   -- Register buffer-update events.
   local detach_bufevent_handle = util.buf_attach(bufnr, {
+    on_bytes = function(_, _, tick, row, col, _, old_rows, old_cols, _, new_rows)
+      bytes_tick, bytes_end_row = tick, row + old_rows
+      bytes_end_col = old_cols + (old_rows == 0 and col or 0)
+      bytes_row_delta = new_rows - old_rows
+    end,
     on_lines = function(_, _, changedtick, first, last, last_updated)
-      if changedtick == vim.NIL then
+      if pending_attach[bufnr] == cancel_attach then
+        if changedtick ~= vim.NIL then
+          metrics:update(first, last, last_updated)
+        end
+      elseif changedtick == vim.NIL then
         -- Handle update preview with inccommand
         -- Temporarily disable tabular view when updates are made with `inccommand`
+        bytes_tick, bytes_row_delta = nil, nil
         view:clear()
         view:lock()
 
@@ -117,45 +173,66 @@ function M.enable(bufnr, opts)
         -- but if canceled, no buffer update event occurs, so unlock on CmdlineLeave event
         vim.api.nvim_create_autocmd("CmdlineLeave", {
           callback = function()
-            view:unlock()
-            vim.b[bufnr].csvview_refresh_requested = true
+            if views.get(bufnr) == view then
+              view:unlock()
+              vim.b[bufnr].csvview_refresh_requested = true
+            end
           end,
           once = true,
         })
       else
         -- Handle normal buffer update events
         view:lock()
-        -- clear line cache before parsing to ensure fresh data
-        parser:invalidate_cache()
-        metrics:update(first, last, last_updated, function(err)
-          if err and err ~= "cancelled" then
-            vim.notify("csvview: failed to update metrics: " .. err, vim.log.levels.ERROR)
-            M.disable(bufnr)
-            return
+        -- Assumption for this optimization: current Neovim Lua buf_attach
+        -- callbacks report on_bytes before on_lines, with the previous tick
+        -- followed by the incremented tick. Also require a matching row delta
+        -- before treating the extmark splice as already applied. The API does
+        -- not provide a shared event ID, so this is only a hint; any mismatch
+        -- takes the conservative deferred-clear path below.
+        local splice_applied = bytes_tick == changedtick - 1 and bytes_row_delta == last_updated - last
+        bytes_tick, bytes_row_delta = nil, nil
+        local at_column_zero = not splice_applied or (bytes_end_row == last and bytes_end_col == 0)
+        local defer_clear = deferred_first ~= nil or not splice_applied
+        local invalid_end = view:on_lines(first, last, last_updated, at_column_zero, defer_clear)
+        if deferred_first then
+          local delta = last_updated - last
+          if deferred_last > last then
+            deferred_last = deferred_last + delta
           end
-
-          -- Request view update.
-          view:unlock()
-          vim.b[bufnr].csvview_refresh_requested = true
-
-          -- To prevent screen flickering during editing, pre-render only the current window range without waiting for redraw timing.
-          -- Since setting extmarks in `nvim_buf_attach` callbacks doesn't render at correct positions, the rendering result at this stage may be incorrect,
-          -- but it will be updated to the correct position at the next redraw timing since we've requested a view update.
-          if vim.api.nvim_win_get_buf(0) == bufnr then
-            local top = vim.fn.line("w0")
-            local bot = vim.fn.line("w$")
-            view:render_lines(top, bot)
-          end
-        end)
+          deferred_first = math.min(deferred_first, first + 1)
+          deferred_last = math.max(deferred_last, invalid_end)
+        elseif defer_clear then
+          -- Undo/redo and joins can report line changes before applying all extmark splices.
+          deferred_first, deferred_last = first + 1, invalid_end
+          vim.schedule(function()
+            local start_line, end_line = deferred_first, deferred_last
+            deferred_first, deferred_last = nil, nil
+            bytes_tick, bytes_row_delta = nil, nil
+            if views.get(bufnr) == view then
+              view:invalidate_range(start_line, end_line)
+              if not metrics:is_dirty() then
+                resume_view()
+              end
+            end
+          end)
+        end
+        min_edit_first = math.min(min_edit_first or first, first)
+        local callback = not update_pending and on_update_end or nil
+        update_pending = true
+        metrics:update(first, last, last_updated, callback)
       end
     end,
     on_reload = function()
+      if pending_attach[bufnr] == cancel_attach then
+        return metrics:compute_buffer()
+      end
       -- Clear and recompute metrics when buffer is reloaded
       view:clear()
-      metrics:clear()
       view:lock()
       metrics:compute_buffer(function(err)
-        if err then
+        if err == "cancelled" then
+          return
+        elseif err then
           vim.notify("csvview: failed to compute metrics: " .. err, vim.log.levels.ERROR)
           M.disable(bufnr)
           return
@@ -169,10 +246,18 @@ function M.enable(bufnr, opts)
 
   local orig_syntax = vim.bo[bufnr].syntax
 
+  cancel_attach = function()
+    pending_attach[bufnr] = nil
+    detach_bufevent_handle()
+    metrics:dispose()
+    vim.b[bufnr].csvview_info = nil
+  end
+  pending_attach[bufnr] = cancel_attach
+
   -- Register detach callback
   on_detach = function()
     detach_bufevent_handle()
-    metrics:clear()
+    metrics:dispose()
     keymap.unregister(opts)
     sticky_header.redraw()
     sticky_columns.redraw()
@@ -182,11 +267,16 @@ function M.enable(bufnr, opts)
   end
 
   -- Calculate metrics and attach view.
-  metrics:compute_buffer(function(err)
+  local function attach_view(err)
+    if pending_attach[bufnr] ~= cancel_attach or err == "cancelled" then
+      return
+    end
     if err then
+      cancel_attach()
       vim.notify("csvview: failed to compute metrics: " .. err, vim.log.levels.ERROR)
       return
     end
+    pending_attach[bufnr] = nil
 
     -- disable builtin syntax highlighting.
     -- NOTE: This is necessary to prevent syntax highlighting from interfering with the custom highlighting of the view.
@@ -198,7 +288,8 @@ function M.enable(bufnr, opts)
     sticky_columns.redraw()
     vim.cmd([[redraw!]])
     vim.api.nvim_exec_autocmds("User", { pattern = "CsvViewAttach", data = bufnr })
-  end)
+  end
+  metrics:compute_buffer(attach_view)
 end
 
 --- disable csv table view
@@ -209,12 +300,13 @@ function M.disable(bufnr)
   end
 
   bufnr = util.resolve_bufnr(bufnr)
-  if not M.is_enabled(bufnr) then
+  if pending_attach[bufnr] then
+    pending_attach[bufnr]()
+  elseif M.is_enabled(bufnr) then
+    views.detach(bufnr)
+  else
     vim.notify("csvview: not enabled for this buffer.")
-    return
   end
-
-  views.detach(bufnr)
 end
 
 --- toggle csv table view
@@ -252,7 +344,7 @@ function M.setup(opts)
   -- Register view rendering trigger
   local ns = vim.api.nvim_create_namespace("csvview.view")
   vim.api.nvim_set_decoration_provider(ns, {
-    on_win = function(_, _, bufnr, toprow, botrow)
+    on_win = function(_, winid, bufnr, toprow, botrow)
       local view = views.get(bufnr)
       if not view or view:is_locked() then
         return false
@@ -264,7 +356,7 @@ function M.setup(opts)
         view:clear()
       end
 
-      local ok, err = xpcall(view.render_lines, util.wrap_stacktrace, view, toprow + 1, botrow + 1)
+      local ok, err = xpcall(view.render_window, util.wrap_stacktrace, view, winid, toprow + 1, botrow + 1)
       if not ok then
         util.print_structured_error("CsvView Rendering Stopped with Error", err)
         views.detach(view.bufnr)
@@ -292,9 +384,22 @@ function M.setup(opts)
       end,
     },
     {
+      event = "OptionSet",
+      pattern = { "tabstop", "vartabstop" },
+      callback = function()
+        local view = views.get(0)
+        if view and view:has_tab_delimiter() then
+          view:clear()
+          sticky_header.redraw()
+          sticky_columns.redraw()
+        end
+      end,
+    },
+    {
       event = "WinClosed",
       callback = function(args)
         local winid = assert(tonumber(args.match))
+        win_overlay.forget(winid)
         sticky_header.close_header_win_for(winid)
         sticky_columns.close_columns_win_for(winid)
       end,
@@ -306,6 +411,8 @@ function M.setup(opts)
         local view = views.get(bufnr)
         if view then
           views.detach(bufnr)
+        elseif pending_attach[bufnr] then
+          pending_attach[bufnr]()
         end
       end,
     },

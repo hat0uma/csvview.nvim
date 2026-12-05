@@ -1,3 +1,4 @@
+local scheduler = require("csvview.scheduler")
 local util = require("csvview.util")
 
 local str_byte = string.byte
@@ -7,67 +8,6 @@ local str_sub = string.sub
 -- LuaJIT specializes traces to the closure objects that are called (and folds their upvalues as constants).
 -- If closures are recreated for every parse, the traces compiled in the first parse no longer match,
 -- and every subsequent parse falls back to the interpreter. Use objects with methods instead.
-
----@class CsvView.Parser.AsyncChunkOptions
----@field chunksize integer
----@field startlnum integer
----@field endlnum integer
----@field cancel_token? { cancelled: boolean }
----@field on_end fun(err: string?)
-
---- Run async chunked processing
----@generic T
----@param opts CsvView.Parser.AsyncChunkOptions
----@param process_chunk fun(ctx: T, chunk_start: integer, chunk_end: integer): integer, integer?
----   Returns: next_lnum, new_endlnum?
----@param ctx T context passed to `process_chunk`
-local function run_async_chunked(opts, process_chunk, ctx)
-  local current_lnum = opts.startlnum
-  local endlnum = opts.endlnum
-
-  -- Notification wrapper for long operations
-  local iter_num = (endlnum - opts.startlnum) / opts.chunksize
-  local on_success = opts.on_end
-  if iter_num > 1000 then
-    local start_time = vim.uv.hrtime()
-    vim.notify("csvview: parsing buffer, please wait...")
-    on_success = function()
-      opts.on_end()
-      local elapsed = (vim.uv.hrtime() - start_time) / 1e6
-      vim.notify(string.format("csvview: parsing buffer done in %d[ms]", elapsed))
-    end
-  end
-
-  local iter ---@type fun()
-  local function do_step()
-    local ok, err = xpcall(iter, util.wrap_stacktrace)
-    if not ok then
-      opts.on_end(util.format_error(err))
-    end
-  end
-
-  iter = function()
-    if opts.cancel_token and opts.cancel_token.cancelled then
-      opts.on_end("cancelled")
-      return
-    end
-
-    local chunk_end = math.min(current_lnum + opts.chunksize - 1, endlnum)
-    local next_lnum, new_endlnum = process_chunk(ctx, current_lnum, chunk_end)
-    current_lnum = next_lnum
-    if new_endlnum then
-      endlnum = new_endlnum
-    end
-
-    if current_lnum <= endlnum then
-      vim.schedule(do_step)
-    else
-      on_success()
-    end
-  end
-
-  do_step()
-end
 
 --- @class CsvView.Parser.Source
 --- @field get_line fun(self: CsvView.Parser.Source, lnum:integer):string?
@@ -173,7 +113,7 @@ end
 
 --- Parsing event handler. Events are dispatched as method calls (`handler:on_field(...)`).
 ---@class CsvView.Parser.Handler
----@field on_comment fun(self: CsvView.Parser.Handler, lnum: integer) called for comment lines
+---@field on_comment fun(self: CsvView.Parser.Handler, lnum: integer): integer? called for comment lines
 ---@field on_record_start fun(self: CsvView.Parser.Handler, lnum: integer) called when a record starts
 ---@field on_field fun(self: CsvView.Parser.Handler, col_idx: integer, lnum: integer, line: string, offset: integer, endpos: integer) called for each field
 ---@field on_record_end fun(self: CsvView.Parser.Handler, startlnum: integer, endlnum: integer, terminated: boolean): integer? called when a record ends. Returns new endlnum if needed.
@@ -228,6 +168,14 @@ function CsvViewParser:invalidate_cache()
   end
 end
 
+function CsvViewParser:delimiter_length()
+  return #self._delim_bytes
+end
+
+function CsvViewParser:line_count()
+  return self._source:get_line_count()
+end
+
 --- Parse the record starting at `lnum` and dispatch parsing events to `handler`.
 ---@param lnum integer
 ---@param handler CsvView.Parser.Handler
@@ -242,8 +190,7 @@ function CsvViewParser:parse_record(lnum, handler)
 
   -- Comment Check
   if self._is_comment_line(lnum, line) then
-    handler:on_comment(lnum)
-    return lnum
+    return lnum, handler:on_comment(lnum)
   end
 
   handler:on_record_start(lnum)
@@ -410,29 +357,39 @@ end
 ---@class CsvView.Parser.RecordsHandler: CsvView.Parser.Handler
 ---@field on_end fun(self: CsvView.Parser.RecordsHandler, err: string?) called when parsing is complete
 
----@class CsvView.Parser.ChunkContext
----@field parser CsvView.Parser
----@field handler CsvView.Parser.RecordsHandler
+---@class CsvView.Parser.ParseTask: CsvView.Scheduler.Task
+local ParseTask = {}
+ParseTask.__index = ParseTask
 
---- Parse the records in a chunk
----@param ctx CsvView.Parser.ChunkContext
----@param chunk_start integer
----@param chunk_end integer
----@return integer next_lnum
----@return integer? new_endlnum
-local function parse_chunk(ctx, chunk_start, chunk_end)
-  local parser = ctx.parser
-  local handler = ctx.handler
-  local lnum = chunk_start
-  local new_endlnum = nil ---@type integer?
+function ParseTask:step(units)
+  if self.cancel_token and self.cancel_token.cancelled then
+    return true
+  end
+
+  local parser, handler = self.parser, self.handler
+  local lnum = self.current_lnum
+  local chunk_end = math.min(lnum + units - 1, self.end_lnum)
   while lnum <= chunk_end do
-    local record_end, endlnum_override = parser:parse_record(lnum, handler)
-    if endlnum_override then
-      new_endlnum = endlnum_override
+    local record_end, extended_end = parser:parse_record(lnum, handler)
+    if extended_end then
+      self.end_lnum = math.max(self.end_lnum, extended_end)
     end
     lnum = record_end + 1
   end
-  return lnum, new_endlnum
+  self.current_lnum = lnum
+  return lnum > self.end_lnum
+end
+
+function ParseTask:finish(err)
+  self.parser:invalidate_cache()
+  if self.cancel_token and self.cancel_token.cancelled then
+    err = "cancelled"
+  end
+  self.handler:on_end(err)
+  if not err and self.started_at then
+    local elapsed = (vim.uv.hrtime() - self.started_at) / 1e6
+    vim.notify(string.format("csvview: parsing buffer done in %d[ms]", elapsed))
+  end
 end
 
 --- Parse records with async chunking, dispatching parsing events to `handler`.
@@ -441,19 +398,24 @@ end
 ---@param startlnum? integer
 ---@param endlnum? integer
 ---@param cancel_token? { cancelled: boolean }
+---@return CsvView.Scheduler.Job
 function CsvViewParser:parse_records(async_chunksize, handler, startlnum, endlnum, cancel_token)
   startlnum = startlnum or 1
   endlnum = endlnum or self._source:get_line_count()
 
-  run_async_chunked({
-    chunksize = async_chunksize,
-    startlnum = startlnum,
-    endlnum = endlnum,
+  local task = setmetatable({
+    parser = self,
+    handler = handler,
+    current_lnum = startlnum,
+    end_lnum = endlnum,
     cancel_token = cancel_token,
-    on_end = function(err)
-      handler:on_end(err)
-    end,
-  }, parse_chunk, { parser = self, handler = handler })
+  }, ParseTask)
+  if (endlnum - startlnum) / async_chunksize > 1000 then
+    task.started_at = vim.uv.hrtime()
+    vim.notify("csvview: parsing buffer, please wait...")
+  end
+
+  return scheduler.run(task, { granularity = async_chunksize })
 end
 
 --- Find the closing quote for a quoted field.
