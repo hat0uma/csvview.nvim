@@ -26,6 +26,17 @@ local function field(store, line, index)
 end
 
 describe("compact line store", function()
+  it("can be reloaded without redefining a named FFI type", function()
+    local module_name = "csvview.store"
+    local loaded = package.loaded[module_name]
+    package.loaded[module_name] = nil
+    local ok, reloaded = pcall(require, module_name)
+    package.loaded[module_name] = loaded
+
+    assert.is_true(ok, reloaded)
+    assert.is_table(reloaded:new(1))
+  end)
+
   it("splits full blocks, shifts line references, and merges after deletion", function()
     local store = Store:new(1)
     local cap = Store.CAP

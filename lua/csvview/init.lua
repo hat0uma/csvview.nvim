@@ -183,6 +183,12 @@ function M.enable(bufnr, opts)
       else
         -- Handle normal buffer update events
         view:lock()
+        -- Assumption for this optimization: current Neovim Lua buf_attach
+        -- callbacks report on_bytes before on_lines, with the previous tick
+        -- followed by the incremented tick. Also require a matching row delta
+        -- before treating the extmark splice as already applied. The API does
+        -- not provide a shared event ID, so this is only a hint; any mismatch
+        -- takes the conservative deferred-clear path below.
         local splice_applied = bytes_tick == changedtick - 1 and bytes_row_delta == last_updated - last
         bytes_tick, bytes_row_delta = nil, nil
         local at_column_zero = not splice_applied or (bytes_end_row == last and bytes_end_col == 0)

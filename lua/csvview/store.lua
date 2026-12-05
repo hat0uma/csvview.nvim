@@ -2,25 +2,25 @@ local bit = require("bit")
 local ffi = require("ffi")
 local band, rshift = bit.band, bit.rshift
 
-ffi.cdef([[
-  typedef struct {
+local line_t = ffi.typeof([[
+  struct {
     uint32_t fbase;
     uint32_t nf;
     int32_t aux;
     int32_t skipped;
     uint8_t kind;
     uint8_t flags;
-  } csvview_line_t;
+  }
 ]])
 
 local CAP = 1024
 local COMMENT, SINGLE, ML_START, ML_CONT = 0, 1, 2, 3
 local TERMINATED, HAS_WIDE, PLACEHOLDER = 1, 2, 4
 local WIDE = 0x7fff
-local lines_t = ffi.typeof("csvview_line_t[?]")
+local lines_t = ffi.typeof("$[?]", line_t)
 local u16 = ffi.typeof("uint16_t[?]")
 local u32 = ffi.typeof("uint32_t[?]")
-local placeholder = ffi.new("csvview_line_t", { kind = SINGLE, flags = PLACEHOLDER })
+local placeholder = ffi.new(line_t, { kind = SINGLE, flags = PLACEHOLDER })
 
 ---@class CsvView.Store
 local Store = {
