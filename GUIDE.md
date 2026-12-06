@@ -278,6 +278,22 @@ Navigate between fields and rows with familiar keyboard shortcuts:
 }
 ```
 
+### Horizontal Scrolling and `sidescrolloff`
+
+If `zl` or `zh` stops scrolling when the cursor is on a delimiter while
+`sidescrolloff` is nonzero, this is a known interaction between Neovim's
+horizontal scrolling and csvview's inline extmarks. As a workaround, set the
+option to zero in the CSV buffer:
+
+```vim
+:setlocal sidescrolloff=0
+```
+
+Alternatively, `:setlocal virtualedit=all` avoids the issue but also changes
+cursor positioning beyond the end of a line. See issue
+[#79](https://github.com/hat0uma/csvview.nvim/issues/79) for the current
+status.
+
 ### Text Objects for Field Selection
 
 ```lua
