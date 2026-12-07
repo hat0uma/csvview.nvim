@@ -27,7 +27,7 @@ end
 function Job:_step_slice(generation)
   local start = hrtime()
   repeat
-    if self._task:step(self._granularity) then
+    if self._task:step(self._granularity, self._budget_ns) then
       return true
     end
   until not self._active or generation ~= self._generation or hrtime() - start >= self._budget_ns

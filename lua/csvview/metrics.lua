@@ -1,164 +1,38 @@
-local ffi = require("ffi")
-local band = require("bit").band
-local ColumnStats = require("csvview.metrics_column")
 local RowMapper = require("csvview.metrics_row_mapper")
 local RowRef = require("csvview.metrics_row")
+local Scanner = require("csvview.scan")
 local Store = require("csvview.store")
+local bit = require("bit")
+local buf_reader = require("csvview.buf_reader")
+local native = require("csvview.native")
 local scheduler = require("csvview.scheduler")
-local strings = require("csvview.strings")
-local byte = string.byte
+local width_mod = require("csvview.width")
 
-local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
+local band = bit.band
+local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
-local fields_t = ffi.typeof([[
-  struct {
-    uint32_t offset;
-    uint32_t end_offset;
-    uint32_t display_width;
-    uint8_t is_number;
-  }[?]
-]])
-local FIELD_CAPACITY = 256
+local BULK_BATCH_LINES = Store.CAP * 16
+local NATIVE_MAX_FULL_LINES = Store.CAP * 256
 
----@class CsvView.MetricsBuilder: CsvView.Parser.Handler
-local Builder = {}
-Builder.__index = Builder
-
-function Builder:new(metrics)
-  return setmetatable({
-    metrics = metrics,
-    fields = fields_t(FIELD_CAPACITY),
-    counts = {},
-    capacity = FIELD_CAPACITY,
-  }, self)
-end
-
--- Update the buckets before replacing the underlying segments. Unchanged
--- widths don't leave and re-enter the histogram on an ordinary content edit.
-local function update_columns(metrics, lnum, skipped, fields, offset, nf)
-  local store, stats = metrics._store, metrics._columns
-  local block, i = store:locate(lnum)
-  local line = block.lines[i]
-  local old_nf = line.nf
-  local old_base, old_skipped = line.fbase, line.skipped
-  local wide = band(line.flags, Store.HAS_WIDE) ~= 0
-  local shared = old_skipped == skipped and math.min(old_nf, nf) or 0
-  for j = 0, shared - 1 do
-    local old = Store.width(block, old_base + j, wide)
-    local new = fields[offset + j].display_width
-    if old ~= new then
-      stats:add(skipped + j + 1, new)
-      stats:remove(skipped + j + 1, old)
-    end
-  end
-  for j = shared, nf - 1 do
-    stats:add(skipped + j + 1, fields[offset + j].display_width)
-  end
-  for j = shared, old_nf - 1 do
-    stats:remove(old_skipped + j + 1, Store.width(block, old_base + j, wide))
-  end
-end
-
-function Builder:on_comment(lnum)
-  local metrics = self.metrics
-  update_columns(metrics, lnum, 0, nil, 0, 0)
-  metrics._store:commit_line(lnum, COMMENT, 0, 0, false, nil, 0, 0)
-end
-
-function Builder:on_record_start(lnum)
-  self.first = lnum
-  self.used = 0
-end
-
-function Builder:on_field(_, lnum, line, offset, end_offset)
-  local width = end_offset - offset
-  local numeric_candidate = width > 0 and byte(line, offset + 1) <= 0x39
-  for i = offset + 1, end_offset do
-    local b = byte(line, i)
-    if b < 0x20 or b >= 0x7f then
-      width = strings.display_width(line, offset, end_offset)
-      numeric_candidate = true
-      break
-    end
-  end
-  local numeric = numeric_candidate and strings.is_number(line, offset, end_offset)
-  local used = self.used
-  if used == self.capacity then
-    self.capacity = self.capacity * 2
-    local grown = fields_t(self.capacity)
-    ffi.copy(grown, self.fields, ffi.sizeof(self.fields))
-    self.fields = grown
-  end
-  local field = self.fields[used]
-  field.offset, field.end_offset, field.display_width = offset, end_offset, width
-  field.is_number = numeric and 1 or 0
-  self.used = used + 1
-  local row = lnum - self.first
-  self.counts[row] = (self.counts[row] or 0) + 1
-end
-
-local function find_max_row(store, col, width)
+local function find_max_row(metrics, col, width)
+  local store = metrics._store
   local lnum = 1
   for _, block in ipairs(store.blocks) do
-    for i = 0, block.n - 1 do
-      local line = block.lines[i]
-      local local_col = col - line.skipped
-      if local_col > 0 and local_col <= line.nf then
-        local wide = band(line.flags, Store.HAS_WIDE) ~= 0
-        if Store.width(block, line.fbase + local_col - 1, wide) == width then
-          return lnum
+    local bn = block.n
+    if block.bnc >= col and block.bmax and block.bmax[col - 1] >= width then
+      for i = 0, bn - 1 do
+        local cur = lnum + i
+        local _, nf, skipped = store:line(cur)
+        local local_col = col - skipped
+        if local_col > 0 and local_col <= nf then
+          local segs, seg_count = metrics:_segments(cur)
+          if local_col <= seg_count and segs[local_col - 1].display_width == width then
+            return cur
+          end
         end
       end
-      lnum = lnum + 1
     end
-  end
-end
-
--- Preserve the legacy rendering padding when a deletion makes an open quote
--- absorb the last record at the lookahead limit.
-local function retain_open_quote_widths(metrics, first, last, terminated)
-  local deleted_through = metrics._deleted_through
-  if not deleted_through or terminated or last <= deleted_through or last ~= metrics._store.nlines then
-    return
-  end
-  if last - first ~= metrics._opts.parser.max_lookahead then
-    return
-  end
-  local store, stats = metrics._store, metrics._columns
-  local kind = store:line(last)
-  if kind ~= SINGLE then
-    return
-  end
-  local block, base, nf, wide = store:fields(last)
-  for col = 1, nf do
-    local width = Store.width(block, base + col - 1, wide)
-    if width == stats.max[col] and stats:width_count(col, width) == 1 then
-      metrics._retained_widths = metrics._retained_widths or {}
-      metrics._retained_widths[col] = width
-    end
-  end
-end
-
-function Builder:on_record_end(first, last, terminated)
-  local metrics, fields, counts = self.metrics, self.fields, self.counts
-  retain_open_quote_widths(metrics, first, last, terminated)
-  local offset, skipped = 0, 0
-  for lnum = first, last do
-    local relative = lnum - first
-    local nf = counts[relative] or 0
-    local kind, aux = SINGLE, 0
-    if first ~= last then
-      if relative == 0 then
-        kind, aux = ML_START, last - first
-      else
-        kind, aux = ML_CONT, relative
-      end
-    end
-    update_columns(metrics, lnum, skipped, fields, offset, nf)
-    metrics._store:commit_line(lnum, kind, aux, skipped, terminated, fields, offset, nf)
-    counts[relative] = nil
-    offset = offset + nf
-    skipped = skipped + math.max(nf - 1, 0)
+    lnum = lnum + bn
   end
 end
 
@@ -167,19 +41,27 @@ local Metrics = {}
 Metrics.__index = Metrics
 
 function Metrics:new(bufnr, opts, parser)
-  local store = Store:new(parser:delimiter_length())
+  local store = Store:new(parser:delimiter_length(), { lazy = true })
   local obj = setmetatable({
     _bufnr = bufnr,
     _opts = opts,
     _parser = parser,
     _store = store,
-    _columns = ColumnStats:new(),
-    _mapper = RowMapper:new(store),
+    _scanner = Scanner.new(opts, parser, bufnr),
     _queue = {},
     _changed = {},
     _callbacks = {},
+    _col_max = {},
+    _ncols = 0,
+    _layout_version = 0,
+    _col_views = {},
+    _seg_gen = 0,
+    _seg_lnum = nil,
+    _seg_cache_gen = -1,
+    _seg_buf = nil,
+    _seg_nf = 0,
   }, self)
-  obj._builder = Builder:new(obj)
+  obj._mapper = RowMapper:new(store, obj)
   return obj
 end
 
@@ -216,6 +98,26 @@ local function add_callback(metrics, on_end)
   end
 end
 
+local function snapshot_before(metrics)
+  if not metrics._before_max then
+    local snap = {}
+    local col_max = metrics._col_max
+    for c = 1, metrics._ncols do
+      snap[c] = col_max[c]
+    end
+    metrics._before_max = snap
+    metrics._before_ncols = metrics._ncols
+    metrics._retained_before = metrics._retained_widths
+  end
+end
+
+function Metrics:_get_bptr()
+  if self._scanner._allow_memline then
+    return buf_reader.get_buf_ptr(self._bufnr)
+  end
+  return nil
+end
+
 function Metrics:_wake()
   if not self._job then
     self._job = scheduler.run(self, { granularity = self._opts.parser.async_chunksize, defer = true })
@@ -228,22 +130,23 @@ function Metrics:compute_buffer(on_end)
     return
   end
   self._parser:invalidate_cache()
+  width_mod.reset()
   local nlines = self._parser:line_count()
-  if not self._version_before then
-    self._version_before, self._retained_before = self:layout_version(), self._retained_widths
-  end
-  self._deleted_through, self._retained_widths = nil, nil
+  snapshot_before(self)
+  self._deleted_through = nil
+  self._retained_widths = nil
+  self._open_quote_candidate = nil
   self._store:reset(nlines)
-  self._columns:reset()
-  self._builder.counts = {}
+  self._col_max = {}
+  self._ncols = 0
+  self._col_views = {}
+  self._seg_gen = self._seg_gen + 1
   self._queue = nlines > 0 and { { s = 1, e = nlines } } or {}
   self._changed = {}
   self._bulk = true
+  self._started_at = vim.uv.hrtime()
+  self._notified_slow = false
   add_callback(self, on_end)
-  if (nlines - 1) / self._opts.parser.async_chunksize > 1000 and not self._started_at then
-    self._started_at = vim.uv.hrtime()
-    vim.notify("csvview: parsing buffer, please wait...")
-  end
   self:_wake()
 end
 
@@ -274,10 +177,9 @@ function Metrics:update(first, prev_last, last, on_end)
     return self:compute_buffer(on_end)
   end
   local store, queue = self._store, self._queue
-  if not self._version_before then
-    self._version_before, self._retained_before = self:layout_version(), self._retained_widths
-  end
+  snapshot_before(self)
   self._parser:invalidate_cache()
+  self._seg_gen = self._seg_gen + 1
 
   local old_n = store.nlines
   local delta = last - prev_last
@@ -294,12 +196,11 @@ function Metrics:update(first, prev_last, last, on_end)
 
   self._deleted_through = delta < 0 and last or nil
   self._retained_widths = nil
+  self._open_quote_candidate = nil
+  self._bulk = false
   if delta > 0 then
     store:insert_placeholders(prev_last + 1, delta)
   elseif delta < 0 then
-    for lnum = last + 1, prev_last do
-      update_columns(self, lnum, 0, nil, 0, 0)
-    end
     store:remove(last + 1, -delta)
   end
   -- Deleting every line can report an empty replacement even though Neovim
@@ -352,18 +253,75 @@ function Metrics:update(first, prev_last, last, on_end)
   self:_wake()
 end
 
-function Metrics:step(units)
-  local queue, store = self._queue, self._store
-  local parser, builder = self._parser, self._builder
+function Metrics:_check_open_quote_eof(first, last, terminated, bptr)
+  local deleted_through = self._deleted_through
+  if not deleted_through or terminated or last <= deleted_through or last ~= self._store.nlines then
+    return
+  end
+  if last - first ~= self._opts.parser.max_lookahead then
+    return
+  end
+  local kind = self._store:line(last)
+  if kind ~= SINGLE then
+    return
+  end
+  self._open_quote_candidate = self._scanner:scan_single_widths(last, bptr)
+end
+
+function Metrics:step(units, budget_ns)
+  local queue, store, scanner = self._queue, self._store, self._scanner
+  local bptr = self:_get_bptr()
+  local total_lines = store.nlines
+
+  -- Notify only if a bulk parse genuinely runs for > 1 second.
+  if self._bulk and self._started_at and not self._notified_slow then
+    if vim.uv.hrtime() - self._started_at >= 1e9 then
+      self._notified_slow = true
+      vim.notify("csvview: parsing buffer, please wait...")
+    end
+  end
+
   local remaining = math.max(1, units)
+  if self._bulk and budget_ns and budget_ns > 0 and units >= 50 then
+    -- Fast path: full-buffer pipelined native SIMD scan when available and within frame budget.
+    local q = queue[1]
+    if
+      native.available
+      and bptr ~= nil
+      and q
+      and #queue == 1
+      and q.s == 1
+      and q.e == total_lines
+      and total_lines <= NATIVE_MAX_FULL_LINES
+      and native.scan_full_buffer(scanner, store, bptr, total_lines)
+    then
+      self._changed[#self._changed + 1] = { s = 1, e = total_lines }
+      table.remove(queue, 1)
+      return true
+    end
+    remaining = math.max(remaining, BULK_BATCH_LINES)
+  end
+
+  local on_open_quote = nil
+  if self._deleted_through then
+    on_open_quote = function(first, last, terminated)
+      self:_check_open_quote_eof(first, last, terminated, bptr)
+    end
+  end
+
   while queue[1] and remaining > 0 do
     local q = queue[1]
     local start = q.s
     q.orig_s = q.orig_s or start
     local chunk_end = math.min(start + remaining - 1, q.e)
-    local next_line = start
-    while next_line <= chunk_end do
-      next_line = parser:parse_record(next_line, builder) + 1
+    local next_line
+    if self._bulk and not on_open_quote then
+      next_line = scanner:scan_bulk_range(start, chunk_end, total_lines, store, bptr)
+    else
+      next_line = start
+      while next_line <= chunk_end do
+        next_line = scanner:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
+      end
     end
     q.s = next_line
     remaining = remaining - (next_line - start)
@@ -394,23 +352,104 @@ function Metrics:step(units)
   return #queue == 0
 end
 
+function Metrics:_recompute_globals()
+  local store, scanner = self._store, self._scanner
+  local blocks = store.blocks
+  local bptr = self:_get_bptr()
+
+  -- Rescan any stale blocks to ensure exact per-block maxima and holder bits.
+  local start_lnum = 1
+  local ncols = 0
+  for _, block in ipairs(blocks) do
+    if block.stale then
+      scanner:rescan_block_max(block, start_lnum, bptr)
+    end
+    if block.bnc > ncols then
+      ncols = block.bnc
+    end
+    start_lnum = start_lnum + block.n
+  end
+
+  local new_max = {}
+  for c = 1, ncols do
+    new_max[c] = -1
+  end
+  for _, block in ipairs(blocks) do
+    local bnc = block.bnc
+    if bnc > 0 then
+      local bmax = block.bmax
+      for c = 1, bnc do
+        local w = bmax[c - 1]
+        if w > new_max[c] then
+          new_max[c] = w
+        end
+      end
+    end
+  end
+  for c = 1, ncols do
+    if new_max[c] < 0 then
+      new_max[c] = nil
+    end
+  end
+
+  self._col_max = new_max
+  self._ncols = ncols
+
+  local views = self._col_views
+  for c, facade in pairs(views) do
+    local w = new_max[c]
+    if w == nil or c > ncols then
+      views[c] = nil
+    else
+      facade.max_width = w
+    end
+  end
+
+  local before_max = self._before_max
+  local before_ncols = self._before_ncols or 0
+  local widths_changed = ncols ~= before_ncols
+  if not widths_changed and before_max then
+    for c = 1, ncols do
+      if new_max[c] ~= before_max[c] then
+        widths_changed = true
+        break
+      end
+    end
+  end
+  if widths_changed then
+    self._layout_version = self._layout_version + 1
+  end
+
+  local candidate = self._open_quote_candidate
+  if candidate then
+    local retained
+    for c, w in ipairs(candidate) do
+      if w > (new_max[c] or -1) then
+        retained = retained or {}
+        retained[c] = w
+      end
+    end
+    self._retained_widths = retained
+  end
+
+  return widths_changed or not vim.deep_equal(self._retained_before, self._retained_widths)
+end
+
 function Metrics:finish(err)
   self._parser:invalidate_cache()
-  if self._bulk and not err then
-    self._store:shrink_to_fit()
+  self._seg_gen = self._seg_gen + 1
+  local widths_changed = false
+  if not err then
+    widths_changed = self:_recompute_globals()
   end
-  if self._builder and self._builder.capacity > FIELD_CAPACITY then
-    self._builder.fields = fields_t(FIELD_CAPACITY)
-    self._builder.capacity = FIELD_CAPACITY
-  end
-  local callbacks, changed, started_at = self._callbacks, self._changed, self._started_at
+  local callbacks, changed, started_at, notified_slow =
+    self._callbacks, self._changed, self._started_at, self._notified_slow
   merge_ranges(changed, self._store.nlines)
-  local widths_changed = self._version_before ~= self:layout_version()
-    or not vim.deep_equal(self._retained_before, self._retained_widths)
   local flags = { widths_changed = widths_changed, changed = changed }
-  self._retained_before = nil
+  self._before_max, self._before_ncols, self._retained_before = nil, nil, nil
   self._queue, self._callbacks, self._changed = {}, {}, {}
-  self._version_before, self._bulk, self._deleted_through, self._started_at = nil, nil, nil, nil
+  self._bulk, self._deleted_through, self._open_quote_candidate = nil, nil, nil
+  self._started_at, self._notified_slow = nil, nil
   local callback_error
   for _, callback in ipairs(callbacks) do
     local ok, failure = pcall(callback, err, flags)
@@ -418,7 +457,7 @@ function Metrics:finish(err)
       callback_error = callback_error or failure
     end
   end
-  if not err and started_at then
+  if not err and notified_slow and started_at then
     vim.notify(string.format("csvview: parsing buffer done in %d[ms]", (vim.uv.hrtime() - started_at) / 1e6))
   end
   if callback_error then
@@ -442,9 +481,15 @@ function Metrics:clear()
     return
   end
   self._store:reset()
-  self._columns:reset()
+  if self._ncols > 0 then
+    self._layout_version = self._layout_version + 1
+  end
+  self._col_max = {}
+  self._ncols = 0
+  self._col_views = {}
   self._retained_widths = nil
-  self._builder.counts = {}
+  self._open_quote_candidate = nil
+  self._seg_gen = self._seg_gen + 1
   if self._job and not self._job:is_idle() then
     self._job:cancel()
   else
@@ -459,7 +504,47 @@ function Metrics:dispose()
   end
   self._disposed = true
   self:clear()
-  self._parser, self._job, self._builder = nil, nil, nil
+  self._parser, self._job, self._scanner = nil, nil, nil
+end
+
+--- On-demand segment parsing for a single line, with 1-entry generation-keyed cache.
+---@param lnum integer
+---@return ffi.cdata* segs
+---@return integer nf
+function Metrics:_segments(lnum)
+  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen then
+    return self._seg_buf, self._seg_nf
+  end
+  width_mod.sync_options()
+  local kind = self._store:line(lnum)
+  if not kind then
+    return self._scanner._segs, 0
+  end
+  local bptr = self:_get_bptr()
+  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
+  self._seg_lnum = lnum
+  self._seg_cache_gen = self._seg_gen
+  self._seg_buf = segs
+  self._seg_nf = nf
+  return segs, nf
+end
+
+--- Fast-path segment parsing when caller already synced width options and resolved `kind` & `bptr`.
+---@param lnum integer
+---@param kind integer
+---@param bptr ffi.cdata*?
+---@return ffi.cdata* segs
+---@return integer nf
+function Metrics:_segments_fast(lnum, kind, bptr)
+  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen then
+    return self._seg_buf, self._seg_nf
+  end
+  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
+  self._seg_lnum = lnum
+  self._seg_cache_gen = self._seg_gen
+  self._seg_buf = segs
+  self._seg_nf = nf
+  return segs, nf
 end
 
 ---@class CsvView.Metrics.RowGetOpts
@@ -474,7 +559,7 @@ function Metrics:row(opts)
   assert(not (opts.lnum and opts.row_idx), "opts.lnum and opts.row_idx are mutually exclusive")
   if opts.lnum then
     if self._store:locate(opts.lnum) then
-      return RowRef:new(self._store, opts.lnum)
+      return RowRef:new(self._store, opts.lnum, self)
     end
   else
     return self._mapper:get_row_by_row_idx(opts.row_idx)
@@ -493,15 +578,27 @@ function Metrics:line_info(lnum)
 end
 
 function Metrics:field_bounds(lnum, i)
-  return self._store:field(lnum, i)
+  if i < 1 or i % 1 ~= 0 then
+    return nil
+  end
+  local kind, nf = self._store:line(lnum)
+  if not kind or i > nf then
+    return nil
+  end
+  local segs, count = self:_segments(lnum)
+  if i > count then
+    return nil
+  end
+  local seg = segs[i - 1]
+  return seg.offset, seg.end_offset, seg.display_width, seg.is_number ~= 0
 end
 
 function Metrics:column_width(col)
-  return self._columns.max[col]
+  return self._col_max[col]
 end
 
 function Metrics:layout_version()
-  return self._columns.version
+  return self._layout_version
 end
 
 ---@class CsvView.Metrics.Column
@@ -512,7 +609,7 @@ end
 local column_mt = {
   __index = function(column, key)
     if key == "max_row" then
-      return find_max_row(column.store, column.index, column.max_width)
+      return find_max_row(column.metrics, column.index, column.max_width)
     end
   end,
 }
@@ -523,11 +620,11 @@ function Metrics:column(col)
   if width == nil then
     return nil
   end
-  local stats = self._columns
-  local facade = stats.views[col]
+  local views = self._col_views
+  local facade = views[col]
   if not facade then
-    facade = setmetatable({ max_width = width, dirty = false, store = self._store, index = col }, column_mt)
-    stats.views[col] = facade
+    facade = setmetatable({ max_width = width, dirty = false, metrics = self, index = col }, column_mt)
+    views[col] = facade
   end
   return facade
 end
@@ -563,7 +660,7 @@ end
 Metrics.get_logical_field_by_offset = Metrics.get_logical_field_by_offet
 
 function Metrics:column_count()
-  return self._columns.ncols
+  return self._ncols
 end
 
 function Metrics:row_count_logical()

@@ -1,6 +1,6 @@
 local bit = require("bit")
 local ffi = require("ffi")
-local band, rshift = bit.band, bit.rshift
+local band, bnot, bor, lshift, rshift = bit.band, bit.bnot, bit.bor, bit.lshift, bit.rshift
 
 local line_t = ffi.typeof([[
   struct {
@@ -13,14 +13,29 @@ local line_t = ffi.typeof([[
   }
 ]])
 
+local lazy_line_t = ffi.typeof([[
+  struct {
+    uint32_t nf;
+    int32_t aux;
+    int32_t skipped;
+    uint8_t kind;
+    uint8_t flags;
+  }
+]])
+
 local CAP = 1024
+local HOLDER_WORDS = CAP / 32
 local COMMENT, SINGLE, ML_START, ML_CONT = 0, 1, 2, 3
 local TERMINATED, HAS_WIDE, PLACEHOLDER = 1, 2, 4
 local WIDE = 0x7fff
 local lines_t = ffi.typeof("$[?]", line_t)
+local lazy_lines_t = ffi.typeof("$[?]", lazy_line_t)
+local holders_t = ffi.typeof("uint32_t[?]")
+local i32 = ffi.typeof("int32_t[?]")
 local u16 = ffi.typeof("uint16_t[?]")
 local u32 = ffi.typeof("uint32_t[?]")
 local placeholder = ffi.new(line_t, { kind = SINGLE, flags = PLACEHOLDER })
+local lazy_placeholder = ffi.new(lazy_line_t, { kind = SINGLE, flags = PLACEHOLDER })
 
 ---@class CsvView.Store
 local Store = {
@@ -35,6 +50,14 @@ local Store = {
 }
 Store.__index = Store
 
+local function adjust_kind(block, kind, delta)
+  if kind == ML_CONT then
+    block.ncont = block.ncont + delta
+  elseif kind == COMMENT then
+    block.ncomment = block.ncomment + delta
+  end
+end
+
 local function new_block()
   return {
     lines = lines_t(CAP),
@@ -47,6 +70,154 @@ local function new_block()
     fend_is32 = false,
   }
 end
+
+local function new_lazy_block(all_placeholder)
+  return {
+    lines = nil,
+    all_placeholder = all_placeholder or false,
+    uniform_nf = nil,
+    n = 0,
+    ncont = 0,
+    ncomment = 0,
+    holders = holders_t(HOLDER_WORDS),
+    bmax = nil,
+    bmax_cap = 0,
+    bnc = 0,
+    stale = false,
+  }
+end
+
+local function holder_get(block, i)
+  return band(block.holders[rshift(i, 5)], lshift(1, band(i, 31))) ~= 0
+end
+
+local function holder_set(block, i)
+  local w = rshift(i, 5)
+  block.holders[w] = bor(block.holders[w], lshift(1, band(i, 31)))
+end
+
+local function holder_clear(block, i)
+  local w = rshift(i, 5)
+  block.holders[w] = band(block.holders[w], bnot(lshift(1, band(i, 31))))
+end
+
+local function ensure_bmax(block, col)
+  if col > block.bmax_cap then
+    local cap = math.max(block.bmax_cap * 2, 32)
+    while col > cap do
+      cap = cap * 2
+    end
+    local nb = i32(cap)
+    if block.bmax then
+      ffi.copy(nb, block.bmax, block.bmax_cap * 4)
+    end
+    for k = block.bmax_cap, cap - 1 do
+      nb[k] = -1
+    end
+    block.bmax = nb
+    block.bmax_cap = cap
+  end
+end
+
+local function materialize_lazy_block(block)
+  local lines = block.lines
+  if lines then
+    return lines
+  end
+  lines = lazy_lines_t(CAP)
+  if block.all_placeholder then
+    for i = 0, block.n - 1 do
+      lines[i] = lazy_placeholder
+    end
+    block.all_placeholder = false
+  elseif block.uniform_nf ~= nil then
+    local nf = block.uniform_nf
+    for i = 0, block.n - 1 do
+      local l = lines[i]
+      l.nf, l.aux, l.skipped, l.kind, l.flags = nf, 0, 0, SINGLE, TERMINATED
+    end
+    block.uniform_nf = nil
+  end
+  block.lines = lines
+  return lines
+end
+
+local function split_lazy_block(block, at)
+  local lines = materialize_lazy_block(block)
+  local tail = new_lazy_block(false)
+  local tlines = lazy_lines_t(CAP)
+  tail.lines = tlines
+  for i = at, block.n - 1 do
+    local line = lines[i]
+    tlines[i - at] = line
+    adjust_kind(tail, line.kind, 1)
+    adjust_kind(block, line.kind, -1)
+    if holder_get(block, i) then
+      holder_set(tail, i - at)
+      holder_clear(block, i)
+    end
+  end
+  tail.n, block.n = block.n - at, at
+  block.stale = true
+  tail.stale = true
+  return tail
+end
+
+local function shift_holders_up(block, from, n, delta)
+  for i = n - 1, from, -1 do
+    if holder_get(block, i) then
+      holder_set(block, i + delta)
+      holder_clear(block, i)
+    else
+      holder_clear(block, i + delta)
+    end
+  end
+end
+
+local function shift_holders_down(block, from, n, delta)
+  for i = from, n - 1 do
+    if holder_get(block, i) then
+      holder_set(block, i - delta)
+      holder_clear(block, i)
+    else
+      holder_clear(block, i - delta)
+    end
+  end
+end
+
+function Store.reset_block_bmax(block)
+  if block.bmax and block.bnc > 0 then
+    for k = 0, block.bnc - 1 do
+      block.bmax[k] = -1
+    end
+  end
+  block.bnc = 0
+  ffi.fill(block.holders, HOLDER_WORDS * 4, 0)
+  block.stale = false
+end
+
+function Store.block_fold_width(block, i, col, width)
+  if col > block.bmax_cap then
+    ensure_bmax(block, col)
+  end
+  if col > block.bnc then
+    block.bnc = col
+  end
+  local bmax = block.bmax
+  local cur = bmax[col - 1]
+  if width >= cur then
+    if width > cur then
+      bmax[col - 1] = width
+    end
+    holder_set(block, i)
+  end
+end
+
+Store.ensure_bmax = ensure_bmax
+Store.holder_get = holder_get
+Store.holder_set = holder_set
+Store.holder_clear = holder_clear
+Store.materialize_lazy_block = materialize_lazy_block
 
 local function resize_pool(block, capacity, is32)
   local fend = (is32 and u32 or u16)(capacity)
@@ -73,14 +244,6 @@ local function ensure_pool(block, needed, is32)
       capacity = math.max(capacity * 2, needed, 64)
     end
     resize_pool(block, capacity, is32 or block.fend_is32)
-  end
-end
-
-local function adjust_kind(block, kind, delta)
-  if kind == ML_CONT then
-    block.ncont = block.ncont + delta
-  elseif kind == COMMENT then
-    block.ncomment = block.ncomment + delta
   end
 end
 
@@ -153,8 +316,8 @@ local function split_block(block, at)
   return tail
 end
 
-function Store:new(delim_len)
-  local obj = setmetatable({ delim_len = delim_len }, self)
+function Store:new(delim_len, opts)
+  local obj = setmetatable({ delim_len = delim_len, _lazy = opts and opts.lazy or false }, self)
   obj:reset()
   return obj
 end
@@ -233,6 +396,15 @@ end
 function Store:line(lnum)
   local block, i = self:locate(lnum)
   if block then
+    if self._lazy then
+      local unf = block.uniform_nf
+      if unf ~= nil then
+        return SINGLE, unf, 0, 0, TERMINATED
+      end
+      if block.all_placeholder then
+        return SINGLE, 0, 0, 0, PLACEHOLDER
+      end
+    end
     local line = block.lines[i]
     return line.kind, line.nf, line.skipped, line.aux, line.flags
   end
@@ -341,23 +513,56 @@ function Store:commit_line(lnum, kind, aux, skipped, terminated, fields, offset,
   maybe_compact(block)
 end
 
+-- Lazy-mode structural commit: stores line metadata (no per-field pools) and tracks holder staleness.
+function Store:commit_structure(lnum, kind, aux, skipped, terminated, nf)
+  local block, i, index = self:locate(lnum)
+  local lines = materialize_lazy_block(block)
+  local line = lines[i]
+  local old_kind = line.kind
+  if holder_get(block, i) then
+    block.stale = true
+    holder_clear(block, i)
+  end
+  if old_kind ~= kind then
+    adjust_kind(block, old_kind, -1)
+    adjust_kind(block, kind, 1)
+    self.ncont = self.ncont + (kind == ML_CONT and 1 or 0) - (old_kind == ML_CONT and 1 or 0)
+    self.ncomment = self.ncomment + (kind == COMMENT and 1 or 0) - (old_kind == COMMENT and 1 or 0)
+    self:_dirty(index + 1)
+  end
+  line.nf, line.aux, line.skipped = nf, aux, skipped
+  line.kind, line.flags = kind, terminated and TERMINATED or 0
+  return block, i
+end
+
 function Store:insert_placeholders(at, count)
   if count == 0 then
     return
   end
   local blocks = self.blocks
+  local lazy = self._lazy
   -- Initial construction and appends retain the uniform layout.
   if at == self.nlines + 1 then
     while count > 0 do
       local block = blocks[#blocks]
       if not block or block.n == CAP then
-        block = new_block()
+        block = lazy and new_lazy_block(true) or new_block()
         blocks[#blocks + 1] = block
         self:_dirty(#blocks)
       end
       local take = math.min(count, CAP - block.n)
-      for i = block.n, block.n + take - 1 do
-        block.lines[i] = placeholder
+      if lazy then
+        if not block.all_placeholder then
+          local lines = materialize_lazy_block(block)
+          for i = block.n, block.n + take - 1 do
+            lines[i] = lazy_placeholder
+            holder_clear(block, i)
+          end
+        end
+      else
+        for i = block.n, block.n + take - 1 do
+          block.lines[i] = placeholder
+        end
       end
       block.n = block.n + take
       self.nlines = self.nlines + take
@@ -370,7 +575,7 @@ function Store:insert_placeholders(at, count)
   local first = index
   if count > CAP - block.n and count <= CAP / 2 and block.n > 1 then
     local split = math.floor(block.n / 2)
-    local tail = split_block(block, split)
+    local tail = lazy and split_lazy_block(block, split) or split_block(block, split)
     table.insert(blocks, index + 1, tail)
     if slot > split then
       block, slot, index = tail, slot - split, index + 1
@@ -379,23 +584,39 @@ function Store:insert_placeholders(at, count)
 
   local suffix
   if count > CAP - block.n and slot < block.n then
-    suffix = split_block(block, slot)
+    suffix = lazy and split_lazy_block(block, slot) or split_block(block, slot)
   end
   local take = math.min(count, CAP - block.n)
-  for i = block.n - 1, slot, -1 do
-    block.lines[i + take] = block.lines[i]
-  end
-  for i = slot, slot + take - 1 do
-    block.lines[i] = placeholder
+  if lazy then
+    if not block.all_placeholder then
+      local lines = materialize_lazy_block(block)
+      for i = block.n - 1, slot, -1 do
+        lines[i + take] = lines[i]
+      end
+      shift_holders_up(block, slot, block.n, take)
+      for i = slot, slot + take - 1 do
+        lines[i] = lazy_placeholder
+        holder_clear(block, i)
+      end
+    end
+  else
+    for i = block.n - 1, slot, -1 do
+      block.lines[i + take] = block.lines[i]
+    end
+    for i = slot, slot + take - 1 do
+      block.lines[i] = placeholder
+    end
   end
   block.n = block.n + take
   local remaining = count - take
   while remaining > 0 do
     index = index + 1
-    local added = new_block()
+    local added = lazy and new_lazy_block(true) or new_block()
     added.n = math.min(remaining, CAP)
-    for i = 0, added.n - 1 do
-      added.lines[i] = placeholder
+    if not lazy then
+      for i = 0, added.n - 1 do
+        added.lines[i] = placeholder
+      end
     end
     table.insert(blocks, index, added)
     remaining = remaining - added.n
@@ -413,30 +634,60 @@ function Store:remove(at, count)
     return
   end
   local blocks = self.blocks
+  local lazy = self._lazy
   local _, slot, index = self:locate(at)
   local first = index
   local remaining = count
   while remaining > 0 do
     local block = blocks[index]
     local take = math.min(remaining, block.n - slot)
-    for i = slot, slot + take - 1 do
-      local line = block.lines[i]
-      adjust_kind(block, line.kind, -1)
-      self.ncont = self.ncont - (line.kind == ML_CONT and 1 or 0)
-      self.ncomment = self.ncomment - (line.kind == COMMENT and 1 or 0)
-      clear_wide(block, line)
-      block.fdead = block.fdead + line.nf
-    end
-    for i = slot + take, block.n - 1 do
-      block.lines[i - take] = block.lines[i]
-    end
-    block.n = block.n - take
-    remaining = remaining - take
-    if block.n == 0 then
-      table.remove(blocks, index)
+    if lazy then
+      for i = slot, slot + take - 1 do
+        if holder_get(block, i) then
+          block.stale = true
+          holder_clear(block, i)
+        end
+      end
+      if block.lines then
+        local lines = block.lines
+        for i = slot, slot + take - 1 do
+          local line = lines[i]
+          adjust_kind(block, line.kind, -1)
+          self.ncont = self.ncont - (line.kind == ML_CONT and 1 or 0)
+          self.ncomment = self.ncomment - (line.kind == COMMENT and 1 or 0)
+        end
+        for i = slot + take, block.n - 1 do
+          lines[i - take] = lines[i]
+        end
+      end
+      shift_holders_down(block, slot + take, block.n, take)
+      block.n = block.n - take
+      remaining = remaining - take
+      if block.n == 0 then
+        table.remove(blocks, index)
+      else
+        index = index + 1
+      end
     else
-      maybe_compact(block)
-      index = index + 1
+      for i = slot, slot + take - 1 do
+        local line = block.lines[i]
+        adjust_kind(block, line.kind, -1)
+        self.ncont = self.ncont - (line.kind == ML_CONT and 1 or 0)
+        self.ncomment = self.ncomment - (line.kind == COMMENT and 1 or 0)
+        clear_wide(block, line)
+        block.fdead = block.fdead + line.nf
+      end
+      for i = slot + take, block.n - 1 do
+        block.lines[i - take] = block.lines[i]
+      end
+      block.n = block.n - take
+      remaining = remaining - take
+      if block.n == 0 then
+        table.remove(blocks, index)
+      else
+        maybe_compact(block)
+        index = index + 1
+      end
     end
     slot = 0
   end
@@ -445,11 +696,52 @@ function Store:remove(at, count)
   for i = math.min(index, #blocks - 1), math.max(first - 1, 1), -1 do
     local left, right = blocks[i], blocks[i + 1]
     if right and left.n + right.n <= CAP then
-      for j = 0, right.n - 1 do
-        copy_line(left, left.n + j, right, j)
+      if lazy then
+        local old_left_n = left.n
+        if
+          (left.all_placeholder and right.all_placeholder)
+          or (left.uniform_nf ~= nil and left.uniform_nf == right.uniform_nf)
+        then
+          left.n = old_left_n + right.n
+        else
+          local llines = materialize_lazy_block(left)
+          local rlines = materialize_lazy_block(right)
+          for j = 0, right.n - 1 do
+            local line = rlines[j]
+            llines[old_left_n + j] = line
+            adjust_kind(left, line.kind, 1)
+          end
+          left.n = old_left_n + right.n
+        end
+        for j = 0, right.n - 1 do
+          if holder_get(right, j) then
+            holder_set(left, old_left_n + j)
+          else
+            holder_clear(left, old_left_n + j)
+          end
+        end
+        if left.stale or right.stale then
+          left.stale = true
+        elseif right.bnc > 0 then
+          ensure_bmax(left, right.bnc)
+          if right.bnc > left.bnc then
+            left.bnc = right.bnc
+          end
+          local lb, rb = left.bmax, right.bmax
+          for c = 0, right.bnc - 1 do
+            if rb[c] > lb[c] then
+              lb[c] = rb[c]
+            end
+          end
+        end
+        table.remove(blocks, i + 1)
+      else
+        for j = 0, right.n - 1 do
+          copy_line(left, left.n + j, right, j)
+        end
+        left.n = left.n + right.n
+        table.remove(blocks, i + 1)
       end
-      left.n = left.n + right.n
-      table.remove(blocks, i + 1)
     end
   end
   self.nlines = self.nlines - count
@@ -459,6 +751,9 @@ end
 
 function Store:shrink_to_fit()
   self._building = false
+  if self._lazy then
+    return
+  end
   for _, block in ipairs(self.blocks) do
     if block.fdead > 0 then
       compact(block)

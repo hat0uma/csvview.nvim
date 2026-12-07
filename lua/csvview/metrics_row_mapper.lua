@@ -5,8 +5,8 @@ local Store = require("csvview.store")
 local RowMapper = {}
 RowMapper.__index = RowMapper
 
-function RowMapper:new(store)
-  return setmetatable({ _store = store }, self)
+function RowMapper:new(store, metrics)
+  return setmetatable({ _store = store, _metrics = metrics }, self)
 end
 
 function RowMapper:physical_to_logical(lnum)
@@ -71,7 +71,7 @@ end
 function RowMapper:get_row_by_row_idx(row_idx)
   local lnum = self:logical_to_physical(row_idx, true)
   if lnum then
-    return RowRef:new(self._store, lnum)
+    return RowRef:new(self._store, lnum, self._metrics)
   end
 end
 
@@ -92,23 +92,42 @@ function RowMapper:get_logical_row_fields(lnum)
     return ranges
   end
   local first, last = store:record_range(lnum)
+  local metrics = self._metrics
   for line = first, last do
-    local block, base, count = store:fields(line)
-    if not block then
+    local _, count, skipped = store:line(line)
+    if not count then
       error(string.format("Logical row not found for lnum=%d", line))
     end
-    local _, _, skipped = store:line(line)
-    local offset = 0
-    for i = 1, count do
-      local col = skipped + i
-      local finish = block.fend[base + i - 1]
-      local range = ranges[col]
-      if range then
-        range.end_row, range.end_col = line, finish
-      else
-        ranges[col] = { start_row = line, start_col = offset, end_row = line, end_col = finish }
+    if metrics then
+      local segs, seg_count = metrics:_segments(line)
+      local limit = math.min(count, seg_count)
+      for i = 1, limit do
+        local col = skipped + i
+        local seg = segs[i - 1]
+        local range = ranges[col]
+        if range then
+          range.end_row, range.end_col = line, seg.end_offset
+        else
+          ranges[col] = { start_row = line, start_col = seg.offset, end_row = line, end_col = seg.end_offset }
+        end
       end
-      offset = finish + store.delim_len
+    else
+      local block, base = store:fields(line)
+      if not block then
+        error(string.format("Logical row not found for lnum=%d", line))
+      end
+      local offset = 0
+      for i = 1, count do
+        local col = skipped + i
+        local finish = block.fend[base + i - 1]
+        local range = ranges[col]
+        if range then
+          range.end_row, range.end_col = line, finish
+        else
+          ranges[col] = { start_row = line, start_col = offset, end_row = line, end_col = finish }
+        end
+        offset = finish + store.delim_len
+      end
     end
   end
   return ranges

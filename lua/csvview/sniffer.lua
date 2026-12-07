@@ -27,6 +27,34 @@ local function create_parser(sample_lines, delimiter, quote_char, comment, max_l
   )
 end
 
+local FieldCounter = {}
+FieldCounter.__index = FieldCounter
+
+function FieldCounter:new()
+  return setmetatable({ is_comment = false, count = 0, last_col = 0 }, self)
+end
+
+function FieldCounter:reset()
+  self.is_comment = false
+  self.count = 0
+  self.last_col = 0
+end
+
+function FieldCounter:on_comment()
+  self.is_comment = true
+end
+
+function FieldCounter:on_record_start() end
+
+function FieldCounter:on_record_end() end
+
+function FieldCounter:on_field(col_idx)
+  if col_idx ~= self.last_col then
+    self.count = self.count + 1
+    self.last_col = col_idx
+  end
+end
+
 ---Calculate consistency score for a delimiter across multiple lines
 ---@param sample_lines string[] Sample lines to analyze
 ---@param delimiter string The delimiter character
@@ -37,6 +65,7 @@ end
 function M._calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
   local lines_to_check = #sample_lines
   local parser = create_parser(sample_lines, delimiter, quote_char, comment, max_lookahead)
+  local counter = FieldCounter:new()
 
   local field_counts = {} ---@type integer[]
   local total_fields = 0
@@ -44,14 +73,15 @@ function M._calculate_consistency_score(sample_lines, delimiter, quote_char, com
 
   local lnum = 1
   while lnum <= lines_to_check do
-    local is_comment, fields, line_end = parser:parse_line(lnum)
+    counter:reset()
+    local line_end = parser:parse_record(lnum, counter)
 
     -- Skip comment lines
-    if not is_comment and #fields > 0 then
-      local n_fields = #fields
-      table.insert(field_counts, n_fields)
-      total_fields = total_fields + n_fields
+    if not counter.is_comment and counter.count > 0 then
+      local n_fields = counter.count
       records_count = records_count + 1
+      field_counts[records_count] = n_fields
+      total_fields = total_fields + n_fields
     end
 
     -- Move to the next line

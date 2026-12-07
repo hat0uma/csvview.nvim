@@ -1,0 +1,355 @@
+local api = vim.api
+local Metrics = require("csvview.metrics")
+local Parser = require("csvview.parser")
+local config = require("csvview.config")
+local native = require("csvview.native")
+local strings = require("csvview.strings")
+local util = require("csvview.util")
+
+--- Compute ground-truth rows and column max widths directly from Parser:parse_record + strings.
+local function reference_parse(lines, opts, quote_char, delimiter)
+  local parser = Parser:new_with_source(
+    quote_char:byte(),
+    delimiter,
+    util.create_is_comment(opts),
+    opts.parser.max_lookahead,
+    Parser.LinesSource:new(lines)
+  )
+  local rows = {}
+  local col_max = {}
+  local ncols = 0
+  local n = #lines
+
+  local rec_fields = {}
+  local rec_counts = {}
+  local rec_first = 1
+
+  local handler = {
+    on_comment = function(_, lnum)
+      rows[lnum] = { type = "comment", fields = {} }
+    end,
+    on_record_start = function(_, lnum)
+      rec_first = lnum
+      rec_fields = {}
+      rec_counts = {}
+    end,
+    on_field = function(_, _, lnum, line, offset, end_offset)
+      local w = strings.display_width(line, offset, end_offset)
+      local num = strings.is_number(line, offset, end_offset)
+      rec_fields[#rec_fields + 1] = { offset, end_offset - offset, w, num }
+      local rel = lnum - rec_first
+      rec_counts[rel] = (rec_counts[rel] or 0) + 1
+    end,
+    on_record_end = function(_, first, last, terminated)
+      local idx = 1
+      local skipped = 0
+      for lnum = first, last do
+        local rel = lnum - first
+        local nf = rec_counts[rel] or 0
+        local rtype = "singleline"
+        if first ~= last then
+          rtype = rel == 0 and "multiline_start" or "multiline_continuation"
+        end
+        local info = { type = rtype, fields = {} }
+        if first ~= last then
+          info.terminated = terminated
+          info.end_loffset = last - lnum
+          if rel > 0 then
+            info.start_loffset = rel
+            info.skipped_ncol = skipped
+          end
+        end
+        for j = 1, nf do
+          local f = rec_fields[idx]
+          idx = idx + 1
+          local col = skipped + j
+          info.fields[col] = f
+          if col > ncols then
+            ncols = col
+          end
+          if not col_max[col] or f[3] > col_max[col] then
+            col_max[col] = f[3]
+          end
+        end
+        rows[lnum] = info
+        skipped = skipped + math.max(nf - 1, 0)
+      end
+    end,
+  }
+
+  local lnum = 1
+  while lnum <= n do
+    lnum = parser:parse_record(lnum, handler) + 1
+  end
+  return { rows = rows, columns = col_max, ncols = ncols }
+end
+
+local function snapshot_metrics(metrics)
+  local rows = {}
+  for lnum = 1, metrics:row_count() do
+    local row = assert(metrics:row({ lnum = lnum }))
+    local info = { type = row.type, fields = {} }
+    if row.type == "multiline_start" or row.type == "multiline_continuation" then
+      info.terminated = row.terminated
+      info.end_loffset = row.end_loffset
+    end
+    if row.type == "multiline_continuation" then
+      info.start_loffset = row.start_loffset
+      info.skipped_ncol = row.skipped_ncol
+    end
+    local offset = row:col_offset()
+    for col = offset + 1, offset + row:field_count() do
+      local f = assert(row:field(col))
+      info.fields[col] = { f.offset, f.len, f.display_width, f.is_number }
+    end
+    rows[lnum] = info
+  end
+  local columns = {}
+  for c = 1, metrics:column_count() do
+    columns[c] = metrics:column_width(c)
+  end
+  return { rows = rows, columns = columns, ncols = metrics:column_count() }
+end
+
+describe("differential scanner verification", function()
+  local buf, saved_ambiwidth, saved_fillchars, saved_listchars
+
+  before_each(function()
+    config.setup()
+    saved_ambiwidth = vim.o.ambiwidth
+    saved_fillchars = vim.o.fillchars
+    saved_listchars = vim.o.listchars
+    buf = api.nvim_create_buf(false, true)
+  end)
+
+  after_each(function()
+    vim.o.ambiwidth = saved_ambiwidth
+    vim.o.fillchars = saved_fillchars
+    vim.o.listchars = saved_listchars
+    if api.nvim_buf_is_valid(buf) then
+      api.nvim_buf_delete(buf, { force = true })
+    end
+  end)
+
+  local function verify_all_engines(lines, raw_opts, label)
+    local opts = config.get(raw_opts or {})
+    local quote = opts.parser.quote_char
+    local delim = type(opts.parser.delimiter) == "string" and opts.parser.delimiter or ","
+    local expected = reference_parse(lines, opts, quote, delim)
+
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+
+    -- 1. Pure LuaJIT + LinesSource (public string path)
+    local p_lines = Parser:new_with_source(
+      quote:byte(),
+      delim,
+      util.create_is_comment(opts),
+      opts.parser.max_lookahead,
+      Parser.LinesSource:new(lines)
+    )
+    local m_lines = Metrics:new(buf, opts, p_lines)
+    m_lines:compute_buffer()
+    m_lines:flush()
+    assert.same(expected, snapshot_metrics(m_lines), label .. " (LinesSource)")
+    m_lines:dispose()
+
+    -- 2. Pure LuaJIT + BufferSource (ml_get_buf zero-copy, native disabled)
+    local saved_avail = native.available
+    native.available = false
+    local p_lua = Parser:new(buf, opts, quote, delim)
+    local m_lua = Metrics:new(buf, opts, p_lua)
+    m_lua:compute_buffer()
+    m_lua:flush()
+    native.available = saved_avail
+    assert.same(expected, snapshot_metrics(m_lua), label .. " (LuaJIT zero-copy)")
+    m_lua:dispose()
+
+    -- 3. Native SIMD/pipelined engine (when compiled and available)
+    if native.available then
+      local p_nat = Parser:new(buf, opts, quote, delim)
+      local m_nat = Metrics:new(buf, opts, p_nat)
+      m_nat:compute_buffer()
+      m_nat:flush()
+      assert.same(expected, snapshot_metrics(m_nat), label .. " (Native SIMD)")
+      m_nat:dispose()
+    end
+  end
+
+  it("matches reference parser on Unicode, tabs, controls, combining marks, and quotes", function()
+    local lines = {
+      "# header comment",
+      "// second comment",
+      'plain,123,-45.6e2,"quoted,comma","escaped""quote"',
+      'ab"cd,ef"gh,"日本語",東京,∞,é',
+      "emoji,😀,👨‍👩‍👧,⚠️,e\204\129,か\227\130\153",
+      "tabs,\t,a\tb,ab\tc,\t123\t",
+      "controls,DEL\127,SOH\1,NUL\0after,C1\194\133",
+      "",
+      ",,,",
+      'open,"line1',
+      "# not a comment inside multiline",
+      "",
+      'line4",tail',
+      'unclosed,"a',
+      "b",
+      "c",
+      "d",
+      "e",
+      "after_lookahead,99",
+    }
+    verify_all_engines(lines, {
+      parser = {
+        delimiter = ",",
+        quote_char = '"',
+        comments = { "#", "//" },
+        comment_lines = 1,
+        max_lookahead = 3,
+      },
+    }, "edge-case corpus")
+  end)
+
+  it("matches reference parser with ambiwidth=double", function()
+    vim.o.fillchars = ""
+    vim.o.listchars = ""
+    vim.o.ambiwidth = "double"
+    local lines = {
+      "col1,col2,col3",
+      "─,①,日本語",
+      "abc,def,123",
+    }
+    verify_all_engines(lines, { parser = { delimiter = "," } }, "ambiwidth=double")
+  end)
+
+  it("matches reference parser with multi-byte and special delimiters", function()
+    local lines = {
+      "a|||b|||c",
+      '"x|||y"|||123|||日本語',
+      'open|||"m1',
+      'm2"|||end',
+    }
+    verify_all_engines(lines, { parser = { delimiter = "|||", max_lookahead = 5 } }, "multi-char delim")
+
+    local mb_lines = {
+      "あ・い・う",
+      '"え・お"・100・か',
+    }
+    verify_all_engines(mb_lines, { parser = { delimiter = "・" } }, "utf8 delim")
+
+    local eq_lines = {
+      'a"b"c',
+      'd""e',
+    }
+    verify_all_engines(eq_lines, { parser = { delimiter = '"', quote_char = '"' } }, "delim == quote")
+  end)
+
+  it("matches reference parser across multi-block pipelined threshold (> 4096 lines)", function()
+    local lines = {}
+    -- 5000 lines exercises 5 Store blocks + native pipelined worker pool (> 4096 rows).
+    for i = 1, 5000 do
+      if i == 1 then
+        lines[i] = "# comment line 1"
+      elseif i == 1024 then
+        -- Wide line (> 256 bytes, > 32 cols) crossing block 1 boundary -> triggers slow-row repair
+        local wide = {}
+        for c = 1, 40 do
+          wide[c] = "col" .. c .. "_" .. string.rep("x", 8)
+        end
+        lines[i] = table.concat(wide, ",")
+      elseif i == 2500 then
+        -- Unseen Unicode (Hangul/Greek/combining) appearing deep in file after prewarm window
+        lines[i] = "한글,Ελληνικά,e\204\129,\t123,plain"
+      elseif i == 3500 then
+        -- Empty line
+        lines[i] = ""
+      else
+        lines[i] = string.format('"Q %d",日本語%d,,Long_%d,%d', i, i, i, i * 3)
+      end
+    end
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, max_lookahead = 10 },
+    }, "5000-line multi-block pipeline")
+
+    -- Now add a multiline record crossing a 1024-line block boundary (lines 1023..1026)
+    lines[1023] = 'before,"cross_block_start'
+    lines[1024] = "middle_line_1,with,commas"
+    lines[1025] = ""
+    lines[1026] = 'cross_block_end",after_col'
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, max_lookahead = 10 },
+    }, "5000-line cross-block multiline seam")
+  end)
+
+  it("matches reference parser on seeded random fuzz inputs", function()
+    local tokens = {
+      "abc",
+      "123",
+      "-4.5e+2",
+      "",
+      '"a,b"',
+      '"x""y"',
+      '"open',
+      'close"',
+      "日本語",
+      "a\tb",
+      "e\204\129",
+      "DEL\127",
+      "#cmt",
+    }
+    local seed = 918273
+    local function rand(n)
+      seed = (seed * 48271) % 2147483647
+      return (seed % n) + 1
+    end
+    local lines = {}
+    for i = 1, 200 do
+      local cols = rand(6) - 1
+      if cols == 0 then
+        lines[i] = ""
+      else
+        local row = {}
+        for c = 1, cols do
+          row[c] = tokens[rand(#tokens)]
+        end
+        lines[i] = table.concat(row, ",")
+      end
+    end
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, comment_lines = 2, max_lookahead = 4 },
+    }, "seeded 200-line fuzz")
+  end)
+
+  it("handles mid-file inserts, splits, deletes, and coalescing across > 1024-line lazy blocks", function()
+    local csvview = require("csvview")
+    local views = require("csvview.view")
+    local lines = {}
+    for i = 1, 2500 do
+      lines[i] = string.format("row_%d,val_%d,%d", i, i, i * 2)
+    end
+    local opts = config.get({
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, max_lookahead = 5 },
+      view = { header_lnum = false },
+    })
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    api.nvim_win_set_buf(0, buf)
+    csvview.enable(buf, opts)
+    assert(vim.wait(2000, function()
+      return csvview.is_enabled(buf)
+    end))
+    local view = assert(views.get(buf))
+
+    -- Insert lines in the middle of full block 1 (triggers split_lazy_block!)
+    api.nvim_buf_set_lines(buf, 500, 500, false, { "inserted_very_wide_cell_1234567890,a,1", "# cmt" })
+    view.metrics:flush()
+    -- Delete across block boundary (triggers lazy remove + block coalescing!)
+    api.nvim_buf_set_lines(buf, 1020, 1040, false, {})
+    view.metrics:flush()
+    -- Delete the wide inserted line (triggers holder stale rescan!)
+    api.nvim_buf_set_lines(buf, 500, 501, false, {})
+    view.metrics:flush()
+
+    local current = api.nvim_buf_get_lines(buf, 0, -1, false)
+    local expected = reference_parse(current, opts, '"', ",")
+    assert.same(expected, snapshot_metrics(view.metrics), "multi-block lazy edits")
+    csvview.disable(buf)
+  end)
+end)

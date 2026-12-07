@@ -261,7 +261,9 @@ function M.enable(bufnr, opts)
     keymap.unregister(opts)
     sticky_header.redraw()
     sticky_columns.redraw()
-    vim.bo[bufnr].syntax = orig_syntax
+    if orig_syntax ~= "" then
+      vim.bo[bufnr].syntax = orig_syntax
+    end
     vim.b[bufnr].csvview_info = nil
     vim.api.nvim_exec_autocmds("User", { pattern = "CsvViewDetach", data = bufnr })
   end
@@ -280,9 +282,13 @@ function M.enable(bufnr, opts)
 
     -- disable builtin syntax highlighting.
     -- NOTE: This is necessary to prevent syntax highlighting from interfering with the custom highlighting of the view.
-    vim.bo[bufnr].syntax = ""
+    if orig_syntax ~= "" then
+      vim.bo[bufnr].syntax = ""
+    end
 
-    keymap.register(opts)
+    if next(opts.keymaps) ~= nil then
+      keymap.register(opts)
+    end
     views.attach(bufnr, view)
     sticky_header.redraw()
     sticky_columns.redraw()

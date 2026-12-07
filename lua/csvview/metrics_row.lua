@@ -46,8 +46,8 @@ local mt = {
   end,
 }
 
-function RowRef:new(store, lnum)
-  return setmetatable({ _store = store, _lnum = lnum }, mt)
+function RowRef:new(store, lnum, metrics)
+  return setmetatable({ _store = store, _lnum = lnum, _metrics = metrics }, mt)
 end
 
 function RowRef:get_type()
@@ -55,7 +55,13 @@ function RowRef:get_type()
 end
 
 function RowRef:field(col_idx)
-  local start, finish, width, numeric = self._store:field(self._lnum, col_idx - self:col_offset())
+  local idx = col_idx - self:col_offset()
+  local start, finish, width, numeric
+  if self._metrics then
+    start, finish, width, numeric = self._metrics:field_bounds(self._lnum, idx)
+  else
+    start, finish, width, numeric = self._store:field(self._lnum, idx)
+  end
   if start then
     return { offset = start, len = finish - start, display_width = width, is_number = numeric }
   end

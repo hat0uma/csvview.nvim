@@ -1,0 +1,5 @@
+# Compiled native accelerator artifacts (built locally via build.lua)
+build/
+*.dll
+*.so
+*.dylib
