@@ -7,42 +7,45 @@ on:
       - main
   workflow_dispatch:
 
+# Read-only by default. Only the release job, which runs on pushes to main
+# after tests pass, is granted write access.
+permissions:
+  contents: read
+
 jobs:
   stylua:
     name: Check code style
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: JohnnyMorganz/stylua-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: JohnnyMorganz/stylua-action@76fd70c03e6340ceaf673366712db9b20560b402 # v5.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          version: latest
-          args: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '' || '--check ' }}--config-path=.stylua.toml ./lua ./tests ./plugin
-      - name: Commit and push changes
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        uses: stefanzweifel/git-auto-commit-action@v4
-        with:
-          commit_message: "style(format): fix code style"
-          branch: ${{ github.head_ref }}
+          version: 2.6.0
+          args: --check --config-path=.stylua.toml ./lua ./tests ./plugin
 
   selene:
     name: Lint code
     runs-on: ubuntu-latest
+    env:
+      SELENE_VERSION: 0.33.0
+      SELENE_SHA256: 713a9c35758e51ca008a00f6fdc2bdfe36504a04212f06e63013fa5a6fe41168
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Selene
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install selene
         run: |
+          curl -fsSL -o selene.zip "https://github.com/Kampfkarren/selene/releases/download/${SELENE_VERSION}/selene-${SELENE_VERSION}-linux.zip"
+          echo "${SELENE_SHA256}  selene.zip" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/selene"
-          curl --fail --location --silent --show-error \
-            https://github.com/Kampfkarren/selene/releases/download/0.33.0/selene-0.33.0-linux.zip \
-            --output "$RUNNER_TEMP/selene.zip"
-          echo "713a9c35758e51ca008a00f6fdc2bdfe36504a04212f06e63013fa5a6fe41168  $RUNNER_TEMP/selene.zip" | sha256sum --check
-          unzip -q "$RUNNER_TEMP/selene.zip" -d "$RUNNER_TEMP/selene"
+          unzip -q selene.zip -d "$RUNNER_TEMP/selene"
+          rm selene.zip
           chmod +x "$RUNNER_TEMP/selene/selene"
           echo "$RUNNER_TEMP/selene" >> "$GITHUB_PATH"
-      - name: Run Selene
+      - name: Run selene
         run: selene --color always ./lua ./tests ./plugin
 
   tests:
@@ -51,16 +54,23 @@ jobs:
     strategy:
       matrix:
         neovim_version: ["v0.10.1", "nightly"]
+    env:
+      PLENARY_SHA: 74b06c6c75e4eeb3108ec01852001636d85a932b
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prepare plenary
         run: |
-          git clone --depth 1 https://github.com/nvim-lua/plenary.nvim ~/.local/share/nvim/site/pack/vendor/start/plenary.nvim
+          dest=~/.local/share/nvim/site/pack/vendor/start/plenary.nvim
+          git init -q "$dest"
+          git -C "$dest" fetch -q --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_SHA"
+          git -C "$dest" checkout -q FETCH_HEAD
           ln -s "$(pwd)" ~/.local/share/nvim/site/pack/vendor/start
 
       - name: Setup neovim
-        uses: rhysd/action-setup-vim@v1
+        uses: rhysd/action-setup-vim@febef33995d6649302e9d88dda81e071b68f16a7 # v1.6.1
         with:
           neovim: true
           version: ${{ matrix.neovim_version }}
@@ -80,6 +90,6 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           release-type: simple
