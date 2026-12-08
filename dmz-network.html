@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DMZとファイアウォールの構成図</title>
-<meta name="claude:search" content="インターネット、外部ファイアウォール、DMZ、内部ファイアウォール、社内LANの関係を描いたネットワーク構成図。DMZ内のWebサーバ・メールサーバ・DNS・プロキシと、許可される通信と遮断される通信を番号付きの矢印で示す。下に通信ルールの表と各機器の役割の説明がある。">
+<meta name="claude:search" content="インターネット、ルータ、外部ファイアウォール、DMZ、内部ファイアウォール、社内LANの関係を機器アイコンと配線で描いたネットワーク構成図。DMZ内のWebサーバ・メールサーバ・DNS・プロキシと、許可される通信と遮断される通信を番号付きの矢印で示す。下に通信ルールの表と各機器の役割の説明がある。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Noto+Serif+JP:wght@600&display=swap" rel="stylesheet">
 <style>
@@ -17,7 +17,7 @@
   --bg:light-dark(#ffffff,#0d1416);--ink:light-dark(#14161a,#e6eaec);--mute:light-dark(#5b6168,#9aa5ab);
   --rule:light-dark(#d9dde1,#2a3337);--teal:light-dark(#0b5d63,#5cc2c8);--red:light-dark(#c1121f,#ff6b6b);
   --zi:light-dark(#f1f2f4,#161c20);--zd:light-dark(#fbf1dc,#262113);--zl:light-dark(#e8eef7,#14202c);
-  --wall:light-dark(#4a4f57,#7d8790);--box:light-dark(#ffffff,#1b2327);--hi:light-dark(#e3f1f1,#123236)}
+  --blue:light-dark(#2b5f9e,#6fa3e0);--cab:light-dark(#8a939c,#5d6870);--df:light-dark(#3d6fa3,#4a7fb8);--dt:light-dark(#7aa3d0,#7fa9d6);--ds:light-dark(#284f7c,#2f5c8a);--scr:light-dark(#d6e6f5,#a9c6e6);--cl:light-dark(#e3ecf6,#1d2a38)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Noto Sans JP",system-ui,sans-serif;overflow-x:clip}
@@ -27,20 +27,24 @@ h2{font:600 22px/1.3 "Noto Serif JP",serif;margin:0 0 14px}
 .lede{max-width:46em;color:var(--mute);margin:0}
 .scroll{overflow-x:auto}
 figure{margin:24px 0 0}
-figure svg{display:block;width:100%;min-width:860px;height:auto;color:var(--ink)}
+figure svg{display:block;width:100%;min-width:900px;height:auto;color:var(--ink)}
 figcaption{font-size:14px;color:var(--mute);margin-top:8px}
+.zone{fill:none;stroke:var(--mute);stroke-width:1.4;stroke-dasharray:8 6}
 .zi{fill:var(--zi)}.zd{fill:var(--zd)}.zl{fill:var(--zl)}
-.wall{fill:var(--wall)}.brick{stroke:var(--bg)}
-.bx{fill:var(--box);stroke:currentColor;stroke-width:1.4}.bx.hi{fill:var(--hi);stroke:var(--teal);stroke-width:2.4}
-.zt{font-size:17px;font-weight:700;fill:currentColor}
-.t{font-size:14px;fill:currentColor}.s{font-size:12px;fill:var(--mute)}
-.ok{stroke:currentColor;stroke-width:2.2;fill:none}
-.px{stroke:var(--teal);stroke-width:3.4;fill:none}
-.ng{stroke:var(--red);stroke-width:2.2;fill:none;stroke-dasharray:7 5}
-.x{stroke:var(--red);stroke-width:4;stroke-linecap:round}
-.bdg circle{fill:var(--ink)}.bdg text{fill:var(--bg);font-size:12px;font-weight:700}
+.zt{font-size:16px;font-weight:700;fill:currentColor}.net{font-size:12px;fill:var(--mute);font-family:ui-monospace,Menlo,monospace}
+.t{font-size:13px;font-weight:700;fill:currentColor}.s{font-size:12px;fill:var(--mute)}
+.cab{stroke:var(--cab);stroke-width:3;fill:none;stroke-linejoin:round}
+.df{fill:var(--df)}.dt{fill:var(--dt)}.ds{fill:var(--ds)}.wf{fill:#b8643a}.wt{fill:#da9068}.ws{fill:#8c4527}
+.mort{stroke:#f3d9c8;stroke-width:1.3;fill:none}.ar{stroke:#fff;stroke-width:2;fill:none;stroke-linecap:round}
+.scr{fill:var(--scr)}.slot{stroke:var(--dt);stroke-width:2}.led{fill:#5be37d}
+.cloud{fill:var(--cl);stroke:var(--df);stroke-width:2}
+.ok{stroke:var(--blue);stroke-width:3;fill:none;stroke-linejoin:round}
+.px{stroke:var(--teal);stroke-width:3.4;fill:none;stroke-linejoin:round}
+.ng{stroke:var(--red);stroke-width:2.6;fill:none;stroke-dasharray:7 5}
+.x{stroke:var(--red);stroke-width:5;stroke-linecap:round}
+.hl{fill:none;stroke:var(--teal);stroke-width:2.4;stroke-dasharray:4 4}
+.bdg text{fill:#fff;font-size:12px;font-weight:700}.bdg circle{fill:var(--blue)}
 .bdg.p circle{fill:var(--teal)}.bdg.n circle{fill:var(--red)}
-.cloud{fill:var(--box);stroke:currentColor;stroke-width:1.4}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:clamp(24px,4vw,56px)}
 ol.key{list-style:none;padding:0;margin:0}
 ol.key li{display:grid;grid-template-columns:28px 1fr;gap:10px;padding:10px 0;border-top:1px solid var(--rule)}
@@ -63,88 +67,96 @@ dt,dd{margin:0;padding:10px 0;border-top:1px solid var(--rule)}dt{font-weight:70
 
 <figure>
 <div class="scroll">
-<svg viewBox="0 0 1200 560" role="img" aria-label="インターネット、外部ファイアウォール、DMZ、内部ファイアウォール、社内LANが左から順に並ぶ構成図。インターネットからはDMZのWebとメールサーバにだけ届き、社内LANへの直接通信は外部ファイアウォールで遮断される。社内PCはDMZのプロキシ経由でインターネットに出る。DMZから社内LANへの通信は内部ファイアウォールで遮断される。">
+<svg viewBox="0 0 1300 630" role="img" aria-label="ネットワーク構成図。インターネット、ルータ、外部ファイアウォール、DMZスイッチにつながるWeb・メール・DNS・プロキシサーバ、内部ファイアウォール、社内コアスイッチにつながるファイルサーバ・DBサーバ・社員PCの順に接続されている。外部からはWebサーバまでしか届かず、社内PCはプロキシ経由でインターネットへ出る。">
 <defs>
-  <pattern id="brick" width="24" height="16" patternUnits="userSpaceOnUse">
-    <path class="brick" d="M0 0H24M0 8H24M12 0V8M0 8V16M24 8V16" stroke-width="1.5" fill="none"/>
-  </pattern>
-  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
-  <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--teal)"/></marker>
+  <marker id="ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--blue)"/></marker>
+  <marker id="ap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--teal)"/></marker>
+  <g id="rt">
+    <path class="df" d="M-34 -10V12A34 10 0 0 0 34 12V-10z"/>
+    <ellipse class="dt" cx="0" cy="-10" rx="34" ry="10"/>
+    <path class="ar" d="M-20 -10H-6M-10 -13.5L-6 -10L-10 -6.5M20 -10H6M10 -13.5L6 -10L10 -6.5"/>
+  </g>
+  <g id="fw">
+    <polygon class="wt" points="-30,-28 -18,-38 30,-38 18,-28"/>
+    <polygon class="ws" points="18,-28 30,-38 30,18 18,28"/>
+    <rect class="wf" x="-30" y="-28" width="48" height="56"/>
+    <path class="mort" d="M-30 -14H18M-30 0H18M-30 14H18M-14 -28V-14M2 -28V-14M-22 -14V0M-6 -14V0M10 -14V0M-14 0V14M2 0V14M-22 14V28M-6 14V28M10 14V28"/>
+  </g>
+  <g id="sw">
+    <polygon class="dt" points="-46,-6 -34,-16 58,-16 46,-6"/>
+    <polygon class="ds" points="46,-6 58,-16 58,0 46,10"/>
+    <rect class="df" x="-46" y="-6" width="92" height="16"/>
+    <path class="ar" d="M-18 -11H-2M-6 -14L-2 -11L-6 -8M30 -11H14M18 -14L14 -11L18 -8" stroke-width="1.6"/>
+  </g>
+  <g id="sv">
+    <polygon class="dt" points="-20,-34 -12,-42 22,-42 14,-34"/>
+    <polygon class="ds" points="14,-34 22,-42 22,26 14,34"/>
+    <rect class="df" x="-20" y="-34" width="34" height="68"/>
+    <path class="slot" d="M-15 -24H9M-15 -16H9M-15 -8H9M-15 0H9"/>
+    <circle class="led" cx="-11" cy="22" r="2.5"/><circle class="led" cx="-3" cy="22" r="2.5"/>
+  </g>
   <g id="pc">
-    <rect x="-26" y="-22" width="52" height="34" rx="3" class="bx"/>
-    <path d="M-8 12V20M8 12V20M-16 22H16" stroke="currentColor" stroke-width="1.6"/>
+    <rect class="df" x="-24" y="-30" width="48" height="34" rx="3"/>
+    <rect class="scr" x="-20" y="-26" width="40" height="26"/>
+    <rect class="ds" x="-4" y="4" width="8" height="8"/>
+    <rect class="dt" x="-16" y="12" width="32" height="5" rx="2"/>
   </g>
 </defs>
 
 <!-- zones -->
-<rect x="20" y="60" width="200" height="480" rx="10" class="zi"/>
-<rect x="300" y="60" width="340" height="480" rx="10" class="zd"/>
-<rect x="720" y="60" width="460" height="480" rx="10" class="zl"/>
-<text x="120" y="92" class="zt" text-anchor="middle">インターネット</text>
-<text x="470" y="92" class="zt" text-anchor="middle">DMZ（非武装地帯）</text>
-<text x="950" y="92" class="zt" text-anchor="middle">社内LAN</text>
+<rect x="15" y="30" width="292" height="580" rx="14" class="zi"/><rect x="15" y="30" width="292" height="580" rx="14" class="zone"/>
+<rect x="405" y="30" width="372" height="580" rx="14" class="zd"/><rect x="405" y="30" width="372" height="580" rx="14" class="zone"/>
+<rect x="882" y="30" width="403" height="580" rx="14" class="zl"/><rect x="882" y="30" width="403" height="580" rx="14" class="zone"/>
+<text x="35" y="62" class="zt">外部（インターネット側）</text>
+<text x="425" y="62" class="zt">DMZ（非武装地帯）</text><text x="425" y="82" class="net">192.168.10.0/24</text>
+<text x="902" y="62" class="zt">社内LAN</text><text x="902" y="82" class="net">192.168.1.0/24</text>
 
-<!-- firewalls -->
-<rect x="235" y="60" width="50" height="480" rx="4" class="wall"/>
-<rect x="235" y="60" width="50" height="480" rx="4" fill="url(#brick)"/>
-<rect x="655" y="60" width="50" height="480" rx="4" class="wall"/>
-<rect x="655" y="60" width="50" height="480" rx="4" fill="url(#brick)"/>
-<text x="260" y="40" class="t" text-anchor="middle" font-weight="700">外部ファイアウォール</text>
-<text x="680" y="40" class="t" text-anchor="middle" font-weight="700">内部ファイアウォール</text>
+<!-- cables -->
+<path class="cab" d="M165 320H206M274 320H335M395 320H545M649 320H800M860 320H944"/>
+<path class="cab" d="M585 306V250H500V212M585 250H670V212"/>
+<path class="cab" d="M585 330V430H500V460M585 430H670V460"/>
+<path class="cab" d="M990 306V250H1080V212M1080 250H1220V212"/>
+<path class="cab" d="M990 330V430H1250V470M1010 430V470M1130 430V470"/>
 
-<!-- internet cloud -->
-<path class="cloud" d="M60 230c-22 0-30-28-10-38c-6-26 26-40 42-24c10-24 52-22 58 4c24-4 36 26 18 40c10 18-6 30-22 26c-10 16-40 16-50 0c-12 10-34 8-36-8z"/>
-<text x="117" y="210" class="t" text-anchor="middle">外部の</text>
-<text x="117" y="228" class="t" text-anchor="middle">利用者・攻撃者</text>
+<!-- devices -->
+<path class="cloud" d="M38 350a28 28 0 0 1 6-54a36 36 0 0 1 58-20a32 32 0 0 1 54 20a26 26 0 0 1 4 54z"/>
+<text x="100" y="330" class="t" text-anchor="middle">インターネット</text>
+<use href="#rt" x="240" y="320"/><text x="240" y="362" class="t" text-anchor="middle">ルータ</text>
+<use href="#fw" x="365" y="320"/><text x="356" y="372" class="t" text-anchor="middle">外部FW</text>
+<use href="#sw" x="591" y="320"/><text x="591" y="368" class="s" text-anchor="middle">DMZスイッチ</text>
+<use href="#fw" x="830" y="320"/><text x="821" y="372" class="t" text-anchor="middle">内部FW</text>
+<use href="#sw" x="996" y="320"/><text x="1052" y="300" class="s">コアスイッチ</text>
 
-<!-- DMZ servers -->
-<rect x="370" y="122" width="200" height="56" rx="6" class="bx"/>
-<text x="470" y="146" class="t" text-anchor="middle" font-weight="700">Webサーバ</text>
-<text x="470" y="165" class="s" text-anchor="middle">公開サイト</text>
-<rect x="370" y="212" width="200" height="56" rx="6" class="bx"/>
-<text x="470" y="236" class="t" text-anchor="middle" font-weight="700">メールサーバ</text>
-<text x="470" y="255" class="s" text-anchor="middle">外部とのメール中継</text>
-<rect x="370" y="302" width="200" height="56" rx="6" class="bx"/>
-<text x="470" y="326" class="t" text-anchor="middle" font-weight="700">DNSサーバ</text>
-<text x="470" y="345" class="s" text-anchor="middle">公開用の名前解決</text>
-<rect x="370" y="400" width="200" height="56" rx="6" class="bx hi"/>
-<text x="470" y="424" class="t" text-anchor="middle" font-weight="700">プロキシサーバ</text>
-<text x="470" y="443" class="s" text-anchor="middle">社内からのWeb通信を中継</text>
+<use href="#sv" x="500" y="170"/><text x="500" y="100" class="t" text-anchor="middle">Webサーバ</text><text x="500" y="117" class="s" text-anchor="middle">公開サイト</text>
+<use href="#sv" x="670" y="170"/><text x="670" y="100" class="t" text-anchor="middle">メールサーバ</text><text x="670" y="117" class="s" text-anchor="middle">SMTP中継</text>
+<use href="#sv" x="500" y="500"/><text x="500" y="560" class="t" text-anchor="middle">DNSサーバ</text><text x="500" y="577" class="s" text-anchor="middle">公開用</text>
+<rect x="636" y="444" width="76" height="102" rx="10" class="hl"/>
+<use href="#sv" x="670" y="500"/><text x="672" y="566" class="t" text-anchor="middle">プロキシ</text><text x="672" y="583" class="s" text-anchor="middle">社内→外の中継</text>
 
-<!-- LAN -->
-<rect x="900" y="122" width="220" height="56" rx="6" class="bx"/>
-<text x="1010" y="146" class="t" text-anchor="middle" font-weight="700">ファイルサーバ</text>
-<text x="1010" y="165" class="s" text-anchor="middle">社内文書</text>
-<rect x="900" y="212" width="220" height="56" rx="6" class="bx"/>
-<text x="1010" y="236" class="t" text-anchor="middle" font-weight="700">業務・DBサーバ</text>
-<text x="1010" y="255" class="s" text-anchor="middle">顧客情報など重要データ</text>
-<use href="#pc" x="820" y="428"/><use href="#pc" x="920" y="428"/><use href="#pc" x="1020" y="428"/><use href="#pc" x="1120" y="428"/>
-<text x="970" y="488" class="t" text-anchor="middle" font-weight="700">社員PC</text>
-<path d="M820 360V390M920 360V390M1020 360V390M1120 360V390M820 360H1120M1010 268V360" stroke="var(--mute)" stroke-width="1.4" fill="none"/>
-<text x="1030" y="318" class="s">社内スイッチ</text>
+<use href="#sv" x="1080" y="170"/><text x="1080" y="100" class="t" text-anchor="middle">ファイルサーバ</text>
+<use href="#sv" x="1220" y="170"/><text x="1220" y="100" class="t" text-anchor="middle">業務・DBサーバ</text><text x="1220" y="117" class="s" text-anchor="middle">重要データ</text>
+<use href="#pc" x="1010" y="500"/><use href="#pc" x="1130" y="500"/><use href="#pc" x="1250" y="500"/>
+<text x="1130" y="545" class="t" text-anchor="middle">社員PC</text>
 
-<!-- ① internet -> web -->
-<path class="ok" d="M188 150H366" marker-end="url(#a)"/>
-<g class="bdg" transform="translate(336 150)"><circle r="11"/><text text-anchor="middle" y="4">1</text></g>
-<!-- ② internet -> mail -->
-<path class="ok" d="M182 240H366" marker-end="url(#a)"/>
-<g class="bdg" transform="translate(336 240)"><circle r="11"/><text text-anchor="middle" y="4">2</text></g>
-<!-- ③ internet -> LAN blocked at FW1 -->
-<path class="ng" d="M80 262V390H246"/>
-<path class="x" d="M250 380l16 20M266 380l-16 20"/>
-<g class="bdg n" transform="translate(110 390)"><circle r="11"/><text text-anchor="middle" y="4">3</text></g>
-<!-- ④ PC -> proxy -> internet -->
-<path class="px" d="M792 428H574" marker-end="url(#ap)"/>
-<path class="px" d="M366 428H150V268" marker-end="url(#ap)"/>
-<g class="bdg p" transform="translate(612 428)"><circle r="11"/><text text-anchor="middle" y="4">4</text></g>
-<g class="bdg p" transform="translate(320 428)"><circle r="11"/><text text-anchor="middle" y="4">4</text></g>
-<!-- ⑤ DMZ -> LAN blocked at FW2 -->
-<path class="ng" d="M574 150H666"/>
-<path class="x" d="M672 140l16 20M688 140l-16 20"/>
-<g class="bdg n" transform="translate(612 150)"><circle r="11"/><text text-anchor="middle" y="4">5</text></g>
+<!-- flows -->
+<path class="ok" d="M160 304H486V216" marker-end="url(#ab)"/>
+<g class="bdg" transform="translate(440 304)"><circle r="11"/><text text-anchor="middle" y="4">1</text></g>
+
+<path class="ng" d="M150 282H344"/>
+<path class="x" d="M348 272l14 18M362 272l-14 18"/>
+<g class="bdg n" transform="translate(250 282)"><circle r="11"/><text text-anchor="middle" y="4">2</text></g>
+
+<path class="px" d="M1024 468V338H684V452" marker-end="url(#ap)"/>
+<path class="px" d="M656 452V346H170" marker-end="url(#ap)"/>
+<g class="bdg p" transform="translate(910 338)"><circle r="11"/><text text-anchor="middle" y="4">3</text></g>
+<g class="bdg p" transform="translate(470 346)"><circle r="11"/><text text-anchor="middle" y="4">3</text></g>
+
+<path class="ng" d="M690 212V290H808"/>
+<path class="x" d="M813 281l14 18M827 281l-14 18"/>
+<g class="bdg n" transform="translate(750 290)"><circle r="11"/><text text-anchor="middle" y="4">4</text></g>
 </svg>
 </div>
-<figcaption>外から届くのはDMZまで。社内LANへの入口は、外部・内部の2枚のファイアウォールで閉じています。</figcaption>
+<figcaption>外から届くのはDMZのサーバまで。社内PCがWebを見るときは、DMZのプロキシを経由してインターネットに出ます。</figcaption>
 </figure>
 </section>
 
@@ -152,11 +164,10 @@ dt,dd{margin:0;padding:10px 0;border-top:1px solid var(--rule)}dt{font-weight:70
 <div>
 <h2>図の矢印</h2>
 <ol class="key">
-<li><b>1</b><span>インターネット → Webサーバ　許可<small>HTTPS（443番）だけを外部ファイアウォールで通す。公開サイトはDMZに置く。</small></span></li>
-<li><b>2</b><span>インターネット → メールサーバ　許可<small>SMTP（25番）を受け、社内メールサーバへ中継する。</small></span></li>
-<li class="n"><b>3</b><span>インターネット → 社内LAN　遮断<small>外部から社内PCやサーバへ直接は一切入れない。</small></span></li>
-<li class="p"><b>4</b><span>社員PC → プロキシ → インターネット　許可<small>社内PCは直接外に出ず、必ずDMZのプロキシ経由。URLフィルタやウイルスチェック、ログ記録をここで行う。</small></span></li>
-<li class="n"><b>5</b><span>DMZ → 社内LAN　遮断<small>Webサーバが乗っ取られても、そこから社内へ踏み込めない。これがDMZを分ける一番の理由。</small></span></li>
+<li><b>1</b><span>インターネット → Webサーバ　許可<small>HTTPS（443番）だけを外部FWで通す。公開サーバはDMZに置く。メール（SMTP 25番）も同じ扱い。</small></span></li>
+<li class="n"><b>2</b><span>インターネット → 社内LAN　遮断<small>外部から社内PCやサーバへ直接は一切入れない。</small></span></li>
+<li class="p"><b>3</b><span>社員PC → プロキシ → インターネット　許可<small>社内PCは直接外に出ず、必ずDMZのプロキシ経由。URLフィルタやウイルスチェック、ログ記録をここで行う。</small></span></li>
+<li class="n"><b>4</b><span>DMZ → 社内LAN　遮断<small>公開サーバが乗っ取られても、そこから社内へ踏み込めない。これがDMZを分ける一番の理由。</small></span></li>
 </ol>
 </div>
 <div>
