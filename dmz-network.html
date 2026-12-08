@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DMZとファイアウォールの構成図</title>
+<meta name="claude:search" content="インターネット、外部ファイアウォール、DMZ、内部ファイアウォール、社内LANの関係を描いたネットワーク構成図。DMZ内のWebサーバ・メールサーバ・DNS・プロキシと、許可される通信と遮断される通信を番号付きの矢印で示す。下に通信ルールの表と各機器の役割の説明がある。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Noto+Serif+JP:wght@600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: 落ち着いた教科書の図版。説明は短く、図が主役。
+   IDEA: ネットワーク設計書の1枚図。左から右へ「外 → 緩衝地帯 → 内」と壁を2枚通る。
+   PICTURE: 3つのゾーンと2枚のレンガ壁、許可/遮断/プロキシ経由の矢印。
+   COLOUR and TYPE: 白地・墨・深いティール1色(プロキシ経路)・赤(遮断)。Noto Serif JP見出し+Noto Sans JP。
+   LAYOUT: 見出し、全幅の図、その下に番号つき凡例と通信ルール表、機器の役割。 */
+:root{color-scheme:light dark;
+  --bg:light-dark(#ffffff,#0d1416);--ink:light-dark(#14161a,#e6eaec);--mute:light-dark(#5b6168,#9aa5ab);
+  --rule:light-dark(#d9dde1,#2a3337);--teal:light-dark(#0b5d63,#5cc2c8);--red:light-dark(#c1121f,#ff6b6b);
+  --zi:light-dark(#f1f2f4,#161c20);--zd:light-dark(#fbf1dc,#262113);--zl:light-dark(#e8eef7,#14202c);
+  --wall:light-dark(#4a4f57,#7d8790);--box:light-dark(#ffffff,#1b2327);--hi:light-dark(#e3f1f1,#123236)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Noto Sans JP",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font:600 clamp(28px,4vw,44px)/1.15 "Noto Serif JP",serif;margin:0 0 12px;text-wrap:balance}
+h2{font:600 22px/1.3 "Noto Serif JP",serif;margin:0 0 14px}
+.lede{max-width:46em;color:var(--mute);margin:0}
+.scroll{overflow-x:auto}
+figure{margin:24px 0 0}
+figure svg{display:block;width:100%;min-width:860px;height:auto;color:var(--ink)}
+figcaption{font-size:14px;color:var(--mute);margin-top:8px}
+.zi{fill:var(--zi)}.zd{fill:var(--zd)}.zl{fill:var(--zl)}
+.wall{fill:var(--wall)}.brick{stroke:var(--bg)}
+.bx{fill:var(--box);stroke:currentColor;stroke-width:1.4}.bx.hi{fill:var(--hi);stroke:var(--teal);stroke-width:2.4}
+.zt{font-size:17px;font-weight:700;fill:currentColor}
+.t{font-size:14px;fill:currentColor}.s{font-size:12px;fill:var(--mute)}
+.ok{stroke:currentColor;stroke-width:2.2;fill:none}
+.px{stroke:var(--teal);stroke-width:3.4;fill:none}
+.ng{stroke:var(--red);stroke-width:2.2;fill:none;stroke-dasharray:7 5}
+.x{stroke:var(--red);stroke-width:4;stroke-linecap:round}
+.bdg circle{fill:var(--ink)}.bdg text{fill:var(--bg);font-size:12px;font-weight:700}
+.bdg.p circle{fill:var(--teal)}.bdg.n circle{fill:var(--red)}
+.cloud{fill:var(--box);stroke:currentColor;stroke-width:1.4}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:clamp(24px,4vw,56px)}
+ol.key{list-style:none;padding:0;margin:0}
+ol.key li{display:grid;grid-template-columns:28px 1fr;gap:10px;padding:10px 0;border-top:1px solid var(--rule)}
+ol.key b{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--ink);color:var(--bg);font-size:12px}
+ol.key .p b{background:var(--teal)}ol.key .n b{background:var(--red)}
+ol.key small{display:block;color:var(--mute);font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-weight:500;color:var(--mute);font-size:13px}
+td.y{color:var(--teal);font-weight:700;white-space:nowrap}td.no{color:var(--red);font-weight:700;white-space:nowrap}
+dl{margin:0;display:grid;grid-template-columns:minmax(0,9em) minmax(0,1fr);gap:0}
+dt,dd{margin:0;padding:10px 0;border-top:1px solid var(--rule)}dt{font-weight:700}
+.note{font-size:14px;color:var(--mute);margin-top:14px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:6em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:5.5em;margin-inline-start:-6em;color:var(--mute)}dl{grid-template-columns:1fr}dd{border-top:0;padding-top:0}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head>
+<body>
+<section class="band">
+<h1>DMZは「外」と「社内」の間に置く緩衝地帯</h1>
+<p class="lede">外部に公開するサーバとプロキシだけをDMZに置き、ファイアウォールを2枚挟みます。インターネットから社内LANへは直接入れず、社内PCがWebを見るときもDMZのプロキシを経由します。</p>
+
+<figure>
+<div class="scroll">
+<svg viewBox="0 0 1200 560" role="img" aria-label="インターネット、外部ファイアウォール、DMZ、内部ファイアウォール、社内LANが左から順に並ぶ構成図。インターネットからはDMZのWebとメールサーバにだけ届き、社内LANへの直接通信は外部ファイアウォールで遮断される。社内PCはDMZのプロキシ経由でインターネットに出る。DMZから社内LANへの通信は内部ファイアウォールで遮断される。">
+<defs>
+  <pattern id="brick" width="24" height="16" patternUnits="userSpaceOnUse">
+    <path class="brick" d="M0 0H24M0 8H24M12 0V8M0 8V16M24 8V16" stroke-width="1.5" fill="none"/>
+  </pattern>
+  <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  <marker id="ap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--teal)"/></marker>
+  <g id="pc">
+    <rect x="-26" y="-22" width="52" height="34" rx="3" class="bx"/>
+    <path d="M-8 12V20M8 12V20M-16 22H16" stroke="currentColor" stroke-width="1.6"/>
+  </g>
+</defs>
+
+<!-- zones -->
+<rect x="20" y="60" width="200" height="480" rx="10" class="zi"/>
+<rect x="300" y="60" width="340" height="480" rx="10" class="zd"/>
+<rect x="720" y="60" width="460" height="480" rx="10" class="zl"/>
+<text x="120" y="92" class="zt" text-anchor="middle">インターネット</text>
+<text x="470" y="92" class="zt" text-anchor="middle">DMZ（非武装地帯）</text>
+<text x="950" y="92" class="zt" text-anchor="middle">社内LAN</text>
+
+<!-- firewalls -->
+<rect x="235" y="60" width="50" height="480" rx="4" class="wall"/>
+<rect x="235" y="60" width="50" height="480" rx="4" fill="url(#brick)"/>
+<rect x="655" y="60" width="50" height="480" rx="4" class="wall"/>
+<rect x="655" y="60" width="50" height="480" rx="4" fill="url(#brick)"/>
+<text x="260" y="40" class="t" text-anchor="middle" font-weight="700">外部ファイアウォール</text>
+<text x="680" y="40" class="t" text-anchor="middle" font-weight="700">内部ファイアウォール</text>
+
+<!-- internet cloud -->
+<path class="cloud" d="M60 230c-22 0-30-28-10-38c-6-26 26-40 42-24c10-24 52-22 58 4c24-4 36 26 18 40c10 18-6 30-22 26c-10 16-40 16-50 0c-12 10-34 8-36-8z"/>
+<text x="117" y="210" class="t" text-anchor="middle">外部の</text>
+<text x="117" y="228" class="t" text-anchor="middle">利用者・攻撃者</text>
+
+<!-- DMZ servers -->
+<rect x="370" y="122" width="200" height="56" rx="6" class="bx"/>
+<text x="470" y="146" class="t" text-anchor="middle" font-weight="700">Webサーバ</text>
+<text x="470" y="165" class="s" text-anchor="middle">公開サイト</text>
+<rect x="370" y="212" width="200" height="56" rx="6" class="bx"/>
+<text x="470" y="236" class="t" text-anchor="middle" font-weight="700">メールサーバ</text>
+<text x="470" y="255" class="s" text-anchor="middle">外部とのメール中継</text>
+<rect x="370" y="302" width="200" height="56" rx="6" class="bx"/>
+<text x="470" y="326" class="t" text-anchor="middle" font-weight="700">DNSサーバ</text>
+<text x="470" y="345" class="s" text-anchor="middle">公開用の名前解決</text>
+<rect x="370" y="400" width="200" height="56" rx="6" class="bx hi"/>
+<text x="470" y="424" class="t" text-anchor="middle" font-weight="700">プロキシサーバ</text>
+<text x="470" y="443" class="s" text-anchor="middle">社内からのWeb通信を中継</text>
+
+<!-- LAN -->
+<rect x="900" y="122" width="220" height="56" rx="6" class="bx"/>
+<text x="1010" y="146" class="t" text-anchor="middle" font-weight="700">ファイルサーバ</text>
+<text x="1010" y="165" class="s" text-anchor="middle">社内文書</text>
+<rect x="900" y="212" width="220" height="56" rx="6" class="bx"/>
+<text x="1010" y="236" class="t" text-anchor="middle" font-weight="700">業務・DBサーバ</text>
+<text x="1010" y="255" class="s" text-anchor="middle">顧客情報など重要データ</text>
+<use href="#pc" x="820" y="428"/><use href="#pc" x="920" y="428"/><use href="#pc" x="1020" y="428"/><use href="#pc" x="1120" y="428"/>
+<text x="970" y="488" class="t" text-anchor="middle" font-weight="700">社員PC</text>
+<path d="M820 360V390M920 360V390M1020 360V390M1120 360V390M820 360H1120M1010 268V360" stroke="var(--mute)" stroke-width="1.4" fill="none"/>
+<text x="1030" y="318" class="s">社内スイッチ</text>
+
+<!-- ① internet -> web -->
+<path class="ok" d="M188 150H366" marker-end="url(#a)"/>
+<g class="bdg" transform="translate(336 150)"><circle r="11"/><text text-anchor="middle" y="4">1</text></g>
+<!-- ② internet -> mail -->
+<path class="ok" d="M182 240H366" marker-end="url(#a)"/>
+<g class="bdg" transform="translate(336 240)"><circle r="11"/><text text-anchor="middle" y="4">2</text></g>
+<!-- ③ internet -> LAN blocked at FW1 -->
+<path class="ng" d="M80 262V390H246"/>
+<path class="x" d="M250 380l16 20M266 380l-16 20"/>
+<g class="bdg n" transform="translate(110 390)"><circle r="11"/><text text-anchor="middle" y="4">3</text></g>
+<!-- ④ PC -> proxy -> internet -->
+<path class="px" d="M792 428H574" marker-end="url(#ap)"/>
+<path class="px" d="M366 428H150V268" marker-end="url(#ap)"/>
+<g class="bdg p" transform="translate(612 428)"><circle r="11"/><text text-anchor="middle" y="4">4</text></g>
+<g class="bdg p" transform="translate(320 428)"><circle r="11"/><text text-anchor="middle" y="4">4</text></g>
+<!-- ⑤ DMZ -> LAN blocked at FW2 -->
+<path class="ng" d="M574 150H666"/>
+<path class="x" d="M672 140l16 20M688 140l-16 20"/>
+<g class="bdg n" transform="translate(612 150)"><circle r="11"/><text text-anchor="middle" y="4">5</text></g>
+</svg>
+</div>
+<figcaption>外から届くのはDMZまで。社内LANへの入口は、外部・内部の2枚のファイアウォールで閉じています。</figcaption>
+</figure>
+</section>
+
+<section class="band grid">
+<div>
+<h2>図の矢印</h2>
+<ol class="key">
+<li><b>1</b><span>インターネット → Webサーバ　許可<small>HTTPS（443番）だけを外部ファイアウォールで通す。公開サイトはDMZに置く。</small></span></li>
+<li><b>2</b><span>インターネット → メールサーバ　許可<small>SMTP（25番）を受け、社内メールサーバへ中継する。</small></span></li>
+<li class="n"><b>3</b><span>インターネット → 社内LAN　遮断<small>外部から社内PCやサーバへ直接は一切入れない。</small></span></li>
+<li class="p"><b>4</b><span>社員PC → プロキシ → インターネット　許可<small>社内PCは直接外に出ず、必ずDMZのプロキシ経由。URLフィルタやウイルスチェック、ログ記録をここで行う。</small></span></li>
+<li class="n"><b>5</b><span>DMZ → 社内LAN　遮断<small>Webサーバが乗っ取られても、そこから社内へ踏み込めない。これがDMZを分ける一番の理由。</small></span></li>
+</ol>
+</div>
+<div>
+<h2>ファイアウォールのルール例</h2>
+<table class="stack">
+<thead><tr><th>壁</th><th>送信元</th><th>宛先</th><th>通信</th><th>判定</th></tr></thead>
+<tbody>
+<tr><td>外部</td><td>インターネット</td><td>Webサーバ</td><td>HTTPS 443</td><td class="y">許可</td></tr>
+<tr><td>外部</td><td>インターネット</td><td>メール／DNS</td><td>SMTP 25／DNS 53</td><td class="y">許可</td></tr>
+<tr><td>外部</td><td>プロキシ</td><td>インターネット</td><td>HTTP/HTTPS</td><td class="y">許可</td></tr>
+<tr><td>外部</td><td>インターネット</td><td>それ以外すべて</td><td>全部</td><td class="no">遮断</td></tr>
+<tr><td>内部</td><td>社員PC</td><td>プロキシ</td><td>8080など</td><td class="y">許可</td></tr>
+<tr><td>内部</td><td>社員PC</td><td>インターネット直接</td><td>全部</td><td class="no">遮断</td></tr>
+<tr><td>内部</td><td>DMZ</td><td>社内LAN</td><td>全部</td><td class="no">遮断</td></tr>
+</tbody>
+</table>
+<p class="note">基本は「全部遮断して、必要なものだけ穴を開ける」。メールの社内への受け渡しのように、例外を開けるときはポートと相手を1対1で絞ります。</p>
+</div>
+</section>
+
+<section class="band">
+<h2>それぞれの役割</h2>
+<dl>
+<dt>外部ファイアウォール</dt><dd>インターネットとDMZの境界。公開サービスのポートとプロキシの外向き通信以外を止める。</dd>
+<dt>DMZ</dt><dd>外から触られる前提の機器を置く区画。破られても被害をここで止められるよう、社内とは壁で分ける。</dd>
+<dt>プロキシサーバ</dt><dd>社内PCの代わりに外部サイトへアクセスする中継役。外から見えるのはプロキシだけなので社内PCの存在を隠せ、閲覧制限やログ取得も一か所でできる。</dd>
+<dt>内部ファイアウォール</dt><dd>DMZと社内LANの境界。社内からDMZへの必要な通信だけ通し、DMZから社内への通信は止める。</dd>
+<dt>社内LAN</dt><dd>社員PCや重要データを置く、最も守るべき区画。外とは直接つながらない。</dd>
+</dl>
+<p class="note">1台のファイアウォールに3つのポート（外・DMZ・内）を持たせる構成もよくありますが、通信の許可・遮断の考え方は同じです。</p>
+</section>
+</body>
+</html>
