@@ -56,12 +56,7 @@ end
 
 function RowRef:field(col_idx)
   local idx = col_idx - self:col_offset()
-  local start, finish, width, numeric
-  if self._metrics then
-    start, finish, width, numeric = self._metrics:field_bounds(self._lnum, idx)
-  else
-    start, finish, width, numeric = self._store:field(self._lnum, idx)
-  end
+  local start, finish, width, numeric = self._metrics:field_bounds(self._lnum, idx)
   if start then
     return { offset = start, len = finish - start, display_width = width, is_number = numeric }
   end

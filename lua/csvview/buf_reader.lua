@@ -3,26 +3,40 @@ local ffi = require("ffi")
 local C = ffi.C
 
 local M = {
-  available = false,
+  available = nil,
   get_fn = nil,
   len_fn = nil,
 }
 
-local function init()
-  local ok = pcall(
-    ffi.cdef,
-    [[
-    void *buflist_findnr(int nr);
-    const uint8_t *ml_get_buf(void *buf, int32_t lnum);
-    int ml_get_buf_len(void *buf, int32_t lnum);
-  ]]
-  )
-  if not ok then
+local cdef_ok = pcall(
+  ffi.cdef,
+  [[
+  void *buflist_findnr(int nr);
+  const uint8_t *ml_get_buf(void *buf, int32_t lnum);
+  int ml_get_buf_len(void *buf, int32_t lnum);
+]]
+)
+if cdef_ok then
+  local fn_ok = pcall(function()
+    M.get_fn = C.ml_get_buf
+    M.len_fn = C.ml_get_buf_len
+  end)
+  if not fn_ok then
+    M.available = false
+  end
+else
+  M.available = false
+end
+
+--- Lazily verify Neovim internal memline ABI on first use (avoids buffer/autocmd side effects at require time).
+local function ensure_probed()
+  if M.available ~= nil then
+    return M.available
+  end
+  if vim.in_fast_event() then
     return false
   end
 
-  -- Runtime ABI smoke test on a temporary scratch buffer:
-  -- verifies ASCII, multibyte UTF-8, and embedded NUL (encoded as 0x0A in memline).
   local test_ok, passed = pcall(function()
     local buf = vim.api.nvim_create_buf(false, true)
     local cleanup_ok, res = pcall(function()
@@ -53,22 +67,15 @@ local function init()
     return cleanup_ok and res
   end)
 
-  if test_ok and passed then
-    M.available = true
-    M.get_fn = C.ml_get_buf
-    M.len_fn = C.ml_get_buf_len
-    return true
-  end
-  return false
+  M.available = test_ok and passed == true
+  return M.available
 end
-
-init()
 
 --- Obtain an opaque Neovim buf_T* pointer for bufnr, or nil if unavailable.
 ---@param bufnr integer
 ---@return ffi.cdata*?
 function M.get_buf_ptr(bufnr)
-  if not M.available then
+  if not ensure_probed() then
     return nil
   end
   if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then

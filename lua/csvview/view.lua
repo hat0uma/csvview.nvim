@@ -278,7 +278,7 @@ end
 
 --- Display width of the first `count` columns, delimiters included.
 ---
---- Mirrors the padding rules of `_render_field`: each column occupies its width
+--- Mirrors the padding rules of `render_lines`: each column occupies its width
 --- plus the configured spacing, and every column is followed by a delimiter.
 --- Returns nil while the metrics for those columns are still being computed.
 ---@param count integer number of columns, counted from the left

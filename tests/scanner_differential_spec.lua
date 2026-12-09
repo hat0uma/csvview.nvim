@@ -154,29 +154,38 @@ describe("differential scanner verification", function()
     assert.same(expected, snapshot_metrics(m_lines), label .. " (LinesSource)")
     m_lines:dispose()
 
-    -- 2. Pure LuaJIT + BufferSource (ml_get_buf zero-copy, single-threaded)
-    local saved_avail = parallel_scan.available
-    local saved_min = parallel_scan.min_lines
-    parallel_scan.available = false
-    local p_lua = Parser:new(buf, opts, quote, delim)
-    local m_lua = Metrics:new(buf, opts, p_lua)
+    -- 2. Main-thread only via config (`parser.workers = 0`)
+    local opts_w0 = vim.deepcopy(opts)
+    opts_w0.parser.workers = 0
+    local p_lua = Parser:new(buf, opts_w0, quote, delim)
+    local m_lua = Metrics:new(buf, opts_w0, p_lua)
     m_lua:compute_buffer()
     m_lua:flush()
-    parallel_scan.available = saved_avail
-    assert.same(expected, snapshot_metrics(m_lua), label .. " (LuaJIT single-thread)")
+    assert.same(expected, snapshot_metrics(m_lua), label .. " (workers=0 main-thread)")
     m_lua:dispose()
 
-    -- 3. Pure LuaJIT parallel uv.new_thread engine (memline path, forced on all sizes)
+    -- 3. Pure LuaJIT parallel uv.new_thread engine (default auto workers, forced on all sizes)
     if parallel_scan.available then
+      local saved_min = parallel_scan.min_lines
       parallel_scan.min_lines = 1
       local p_par = Parser:new(buf, opts, quote, delim)
       local m_par = Metrics:new(buf, opts, p_par)
       m_par:compute_buffer()
       m_par:flush()
-      assert.same(expected, snapshot_metrics(m_par), label .. " (LuaJIT parallel memline)")
+      assert.same(expected, snapshot_metrics(m_par), label .. " (parallel auto workers)")
       m_par:dispose()
 
-      -- 4. Pure LuaJIT parallel uv.new_thread engine (public nvim_buf_get_lines fallback)
+      -- 4. Single worker thread via config (`parser.workers = 1`)
+      local opts_w1 = vim.deepcopy(opts)
+      opts_w1.parser.workers = 1
+      local p_w1 = Parser:new(buf, opts_w1, quote, delim)
+      local m_w1 = Metrics:new(buf, opts_w1, p_w1)
+      m_w1:compute_buffer()
+      m_w1:flush()
+      assert.same(expected, snapshot_metrics(m_w1), label .. " (workers=1)")
+      m_w1:dispose()
+
+      -- 5. Pure LuaJIT parallel uv.new_thread engine (public nvim_buf_get_lines fallback)
       local saved_br = buf_reader.available
       buf_reader.available = false
       local p_pub = Parser:new(buf, opts, quote, delim)
@@ -185,7 +194,7 @@ describe("differential scanner verification", function()
       m_pub:flush()
       buf_reader.available = saved_br
       parallel_scan.min_lines = saved_min
-      assert.same(expected, snapshot_metrics(m_pub), label .. " (LuaJIT parallel public API)")
+      assert.same(expected, snapshot_metrics(m_pub), label .. " (parallel public API)")
       m_pub:dispose()
     end
   end

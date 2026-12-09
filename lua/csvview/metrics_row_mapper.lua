@@ -98,35 +98,16 @@ function RowMapper:get_logical_row_fields(lnum)
     if not count then
       error(string.format("Logical row not found for lnum=%d", line))
     end
-    if metrics then
-      local segs, seg_count = metrics:_segments(line)
-      local limit = math.min(count, seg_count)
-      for i = 1, limit do
-        local col = skipped + i
-        local seg = segs[i - 1]
-        local range = ranges[col]
-        if range then
-          range.end_row, range.end_col = line, seg.end_offset
-        else
-          ranges[col] = { start_row = line, start_col = seg.offset, end_row = line, end_col = seg.end_offset }
-        end
-      end
-    else
-      local block, base = store:fields(line)
-      if not block then
-        error(string.format("Logical row not found for lnum=%d", line))
-      end
-      local offset = 0
-      for i = 1, count do
-        local col = skipped + i
-        local finish = block.fend[base + i - 1]
-        local range = ranges[col]
-        if range then
-          range.end_row, range.end_col = line, finish
-        else
-          ranges[col] = { start_row = line, start_col = offset, end_row = line, end_col = finish }
-        end
-        offset = finish + store.delim_len
+    local segs, seg_count = metrics:_segments(line)
+    local limit = math.min(count, seg_count)
+    for i = 1, limit do
+      local col = skipped + i
+      local seg = segs[i - 1]
+      local range = ranges[col]
+      if range then
+        range.end_row, range.end_col = line, seg.end_offset
+      else
+        ranges[col] = { start_row = line, start_col = seg.offset, end_row = line, end_col = seg.end_offset }
       end
     end
   end

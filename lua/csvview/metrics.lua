@@ -41,7 +41,7 @@ local Metrics = {}
 Metrics.__index = Metrics
 
 function Metrics:new(bufnr, opts, parser)
-  local store = Store:new(parser:delimiter_length(), { lazy = true })
+  local store = Store:new(parser:delimiter_length())
   local obj = setmetatable({
     _bufnr = bufnr,
     _opts = opts,
@@ -296,7 +296,8 @@ function Metrics:step(units, budget_ns)
             slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
           end
           if slice_rows > 0 then
-            local scanned = parallel_scan.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines)
+            local scanned =
+              parallel_scan.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines, self._opts.parser.workers)
             if scanned and scanned > 0 then
               q.orig_s = q.orig_s or q.s
               q.s = q.s + scanned
@@ -331,14 +332,9 @@ function Metrics:step(units, budget_ns)
     local start = q.s
     q.orig_s = q.orig_s or start
     local chunk_end = math.min(start + remaining - 1, q.e)
-    local next_line
-    if self._bulk and not on_open_quote then
-      next_line = scanner:scan_bulk_range(start, chunk_end, total_lines, store, bptr)
-    else
-      next_line = start
-      while next_line <= chunk_end do
-        next_line = scanner:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
-      end
+    local next_line = start
+    while next_line <= chunk_end do
+      next_line = scanner:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
     end
     q.s = next_line
     remaining = remaining - (next_line - start)

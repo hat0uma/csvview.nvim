@@ -7,7 +7,7 @@ local C = ffi.C
 local CAP = Store.CAP
 local COMMENT, SINGLE, TERMINATED = Store.COMMENT, Store.SINGLE, Store.TERMINATED
 local ensure_bmax = Store.ensure_bmax
-local materialize_lazy_block = Store.materialize_lazy_block
+local materialize_block = Store.materialize_block
 local uv = vim.uv
 
 local IS_WIN = ffi.os == "Windows"
@@ -44,7 +44,6 @@ local JOB_CDEF = [[
     uint32_t block_idx;
     uint8_t delim;
     uint8_t quote;
-    uint8_t is_win;
     uint8_t stop;
     uint8_t uniform;
     uint8_t seam;
@@ -59,9 +58,6 @@ local JOB_CDEF = [[
 ]]
 
 local function init()
-  if os.getenv("CSVVIEW_NO_THREADS") == "1" then
-    return false
-  end
   if not (uv and type(uv.new_thread) == "function" and type(uv.thread_join) == "function") then
     return false
   end
@@ -152,46 +148,25 @@ local function u64_split(v)
   return tonumber(v % TWO32), tonumber(v / TWO32)
 end
 
+local function retry_io(fn, fd, buf)
+  while true do
+    local r = fn(fd, buf, 1)
+    if r >= 0 or ffi.errno() ~= EINTR then
+      return r
+    end
+  end
+end
+
 --- Worker thread entry point (runs in an isolated LuaJIT state via vim.uv.new_thread).
 --- Must NOT capture any upvalues.
-local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
+local function worker_entry(job_addr_lo, job_addr_hi, job_cdef, comment_kind, single_kind)
   local ffi_t = require("ffi")
   local bit_t = require("bit")
   local band, bor, lshift, rshift = bit_t.band, bit_t.bor, bit_t.lshift, bit_t.rshift
   local C_t = ffi_t.C
   local is_win = ffi_t.os == "Windows"
 
-  ffi_t.cdef([[
-    void *realloc(void *ptr, size_t size);
-    typedef struct {
-      uint64_t sync_go;
-      uint64_t sync_done;
-      uint64_t cw_ptr;
-      uint64_t data_ptr;
-      uint64_t bmax_ptr;
-      uint64_t comment_ptr;
-      uint32_t data_cap;
-      uint32_t bmax_cap;
-      uint32_t nrows;
-      uint32_t start_lnum;
-      uint32_t comment_lines;
-      uint32_t ncomments;
-      uint32_t block_idx;
-      uint8_t delim;
-      uint8_t quote;
-      uint8_t is_win;
-      uint8_t stop;
-      uint8_t uniform;
-      uint8_t seam;
-      uint8_t has_slow;
-      uint8_t had_error;
-      uint32_t uniform_nf;
-      uint32_t nc;
-      uint32_t holders[32];
-      uint32_t nf[1024];
-      uint8_t kind[1024];
-    } CsvViewLuaWorkerJob;
-  ]])
+  ffi_t.cdef("void *realloc(void *ptr, size_t size);\n" .. job_cdef)
 
   local k32_t = nil
   local token_buf = nil
@@ -221,11 +196,7 @@ local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
     if is_win then
       k32_t.WaitForSingleObject(go_handle, 0xFFFFFFFF)
     else
-      while true do
-        local r = C_t.read(go_handle, token_buf, 1)
-        if r >= 0 or ffi_t.errno() ~= 4 then
-          break
-        end
+      while C_t.read(go_handle, token_buf, 1) < 0 and ffi_t.errno() == 4 do
       end
     end
   end
@@ -235,11 +206,7 @@ local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
       k32_t.SetEvent(done_handle)
     else
       token_buf[0] = 1
-      while true do
-        local r = C_t.write(done_handle, token_buf, 1)
-        if r >= 0 or ffi_t.errno() ~= 4 then
-          break
-        end
+      while C_t.write(done_handle, token_buf, 1) < 0 and ffi_t.errno() == 4 do
       end
     end
   end
@@ -357,6 +324,34 @@ local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
       return typed, ncap
     end
 
+    -- Fold one field's width into bmax without creating closures inside the job loop (avoids LuaJIT FNEW/UCLO).
+    -- Returns: status (1 = holder, 0 = not holder, -1 = slow/oom), bmax, bmax_cap
+    local function fold_field(data, bmax, bmax_cap, col, s, e, hi)
+      local w
+      if hi then
+        w = wide_worker(data, s, e)
+        if w < 0 then
+          return -1, bmax, bmax_cap
+        end
+      else
+        w = e - s
+      end
+      if col >= bmax_cap then
+        bmax, bmax_cap = grow_bmax(col)
+        if bmax == nil then
+          return -1, nil, bmax_cap
+        end
+      end
+      local cur = bmax[col]
+      if w >= cur then
+        if w > cur then
+          bmax[col] = w
+        end
+        return 1, bmax, bmax_cap
+      end
+      return 0, bmax, bmax_cap
+    end
+
     while true do
       wait_go()
       if job.stop ~= 0 then
@@ -445,28 +440,12 @@ local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
                 i = i + 1
               end
             elseif k == 1 then
-              local w
-              if hi then
-                w = wide_worker(data, s, i)
-                if w < 0 then
-                  has_slow = 1
-                  break
-                end
-              else
-                w = i - s
-              end
-              if col >= bmax_cap then
-                bmax, bmax_cap = grow_bmax(col)
-                if bmax == nil then
-                  has_slow = 1
-                  break
-                end
-              end
-              local cur = bmax[col]
-              if w >= cur then
-                if w > cur then
-                  bmax[col] = w
-                end
+              local st
+              st, bmax, bmax_cap = fold_field(data, bmax, bmax_cap, col, s, i, hi)
+              if st < 0 then
+                has_slow = 1
+                break
+              elseif st > 0 then
                 is_holder = true
               end
               col = col + 1
@@ -490,28 +469,12 @@ local function worker_entry(job_addr_lo, job_addr_hi, comment_kind, single_kind)
             break
           end
 
-          local w
-          if hi then
-            w = wide_worker(data, s, i)
-            if w < 0 then
-              has_slow = 1
-              break
-            end
-          else
-            w = i - s
-          end
-          if col >= bmax_cap then
-            bmax, bmax_cap = grow_bmax(col)
-            if bmax == nil then
-              has_slow = 1
-              break
-            end
-          end
-          local cur = bmax[col]
-          if w >= cur then
-            if w > cur then
-              bmax[col] = w
-            end
+          local st
+          st, bmax, bmax_cap = fold_field(data, bmax, bmax_cap, col, s, i, hi)
+          if st < 0 then
+            has_slow = 1
+            break
+          elseif st > 0 then
             is_holder = true
           end
 
@@ -551,6 +514,7 @@ end
 
 -- Persistent lazy worker pool (created on first large scan, cleaned up on VimLeavePre).
 local pool = nil
+local cleanup_registered = false
 
 local function shutdown_pool()
   local p = pool
@@ -566,13 +530,7 @@ local function shutdown_pool()
     if IS_WIN then
       k32.SetEvent(p.go_handles[w])
     else
-      local fd = p.go_write_fds[w]
-      while true do
-        local r = C.write(fd, token, 1)
-        if r >= 0 or ffi.errno() ~= EINTR then
-          break
-        end
-      end
+      retry_io(C.write, p.go_write_fds[w], token)
     end
   end
 
@@ -600,13 +558,24 @@ local function shutdown_pool()
   C.free(p.jobs)
 end
 
-local function create_pool()
-  local nworkers = tonumber(os.getenv("CSVVIEW_WORKERS"))
-  if not nworkers then
-    local cpus = (uv.available_parallelism and uv.available_parallelism()) or 4
-    nworkers = math.max(2, math.min(8, cpus - 1))
-  else
-    nworkers = math.max(1, math.min(16, math.floor(nworkers)))
+local function resolve_worker_count(workers)
+  if workers ~= nil then
+    local n = math.floor(workers)
+    if n <= 0 then
+      return 0
+    end
+    return math.min(16, n)
+  end
+  local cpus = (uv.available_parallelism and uv.available_parallelism()) or 4
+  return math.max(2, math.min(8, cpus - 1))
+end
+
+local function ensure_pool(nworkers)
+  if pool and pool.nworkers == nworkers then
+    return pool
+  end
+  if pool then
+    shutdown_pool()
   end
 
   local jobs_raw = C.malloc(ffi.sizeof("CsvViewLuaWorkerJob") * nworkers)
@@ -699,12 +668,11 @@ local function create_pool()
       jobs[w].data_cap = INITIAL_SLOT_CAP
       jobs[w].bmax_ptr = ptr_to_u64(bmax)
       jobs[w].bmax_cap = INITIAL_BMAX_CAP
-      jobs[w].is_win = IS_WIN and 1 or 0
       jobs[w].stop = 0
       jobs[w].had_error = 0
 
       local lo, hi = u64_split(ptr_to_u64(jobs + w))
-      p.threads[w + 1] = uv.new_thread(worker_entry, lo, hi, COMMENT, SINGLE)
+      p.threads[w + 1] = uv.new_thread(worker_entry, lo, hi, JOB_CDEF, COMMENT, SINGLE)
       created = w + 1
     end
   end)
@@ -718,10 +686,13 @@ local function create_pool()
   end
 
   pool = p
-  vim.api.nvim_create_autocmd("VimLeavePre", {
-    once = true,
-    callback = shutdown_pool,
-  })
+  if not cleanup_registered then
+    cleanup_registered = true
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      once = true,
+      callback = shutdown_pool,
+    })
+  end
   return pool
 end
 
@@ -750,23 +721,14 @@ local function signal_worker(p, w)
     k32.SetEvent(p.go_handles[w])
   else
     p.token[0] = 1
-    local fd = p.go_write_fds[w]
-    while true do
-      local r = C.write(fd, p.token, 1)
-      if r >= 0 or ffi.errno() ~= EINTR then
-        break
-      end
-    end
+    retry_io(C.write, p.go_write_fds[w], p.token)
   end
 end
 
 local function wait_any_worker(p)
   if IS_WIN then
     local res = k32.WaitForMultipleObjects(p.nworkers, p.done_handles, 0, 0xFFFFFFFF)
-    if res < p.nworkers then
-      return res
-    end
-    return -1
+    return res < p.nworkers and res or -1
   end
   local n = p.nworkers
   local pfds = p.pollfds
@@ -778,13 +740,7 @@ local function wait_any_worker(p)
     if r > 0 then
       for w = 0, n - 1 do
         if pfds[w].revents ~= 0 then
-          local fd = p.done_read_fds[w]
-          while true do
-            local rr = C.read(fd, p.token, 1)
-            if rr >= 0 or ffi.errno() ~= EINTR then
-              break
-            end
-          end
+          retry_io(C.read, p.done_read_fds[w], p.token)
           return w
         end
       end
@@ -825,18 +781,19 @@ end
 local ml_get_buf = buf_reader.get_fn
 local ml_get_buf_len = buf_reader.len_fn
 
---- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` in parallel using Pure LuaJIT
+--- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` using Pure LuaJIT
 --- `vim.uv.new_thread` workers and commit directly into `store`.
 --- Returns the number of cleanly committed lines (`>= nrows`, always ending on a record boundary),
---- or nil if parallel scan cannot be used for this dialect/buffer so caller falls back to `Scanner`.
+--- or nil if parallel scan is disabled/unsupported for this dialect/buffer.
 ---@param scanner CsvView.Scanner
 ---@param store CsvView.Store
 ---@param bptr ffi.cdata*?
 ---@param start_lnum integer 1-based, must satisfy `(start_lnum - 1) % Store.CAP == 0`
 ---@param nrows integer
 ---@param total_lines integer
+---@param workers integer?
 ---@return integer? scanned_lines
-function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
+function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, workers)
   if not M.available or nrows <= 0 or not store._uniform then
     return nil
   end
@@ -856,7 +813,12 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
     return nil
   end
 
-  local p = pool or create_pool()
+  local nworkers = resolve_worker_count(workers)
+  if nworkers <= 0 then
+    return nil
+  end
+
+  local p = ensure_pool(nworkers)
   if not p then
     return nil
   end
@@ -867,22 +829,24 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
   end
   local cbuf_u64 = cbuf ~= nil and ptr_to_u64(cbuf) or ffi.new("uint64_t", 0)
 
-  -- Pre-warm the BMP width table on the first 64 lines of this slice so workers hit Tier 1 immediately.
-  local pre_n = math.min(64, nrows)
-  if bptr ~= nil then
-    for r = 0, pre_n - 1 do
-      local lp = ml_get_buf(bptr, start_lnum + r)
-      local ln = ml_get_buf_len(bptr, start_lnum + r)
-      if lp ~= nil and ln > 0 then
-        width_mod.prewarm_ptr(lp, ln)
+  -- Pre-warm the BMP width table on the first slice so workers hit Tier 1 immediately.
+  if start_lnum == 1 then
+    local pre_n = math.min(64, nrows)
+    if bptr ~= nil then
+      for r = 0, pre_n - 1 do
+        local lp = ml_get_buf(bptr, 1 + r)
+        local ln = ml_get_buf_len(bptr, 1 + r)
+        if lp ~= nil and ln > 0 then
+          width_mod.prewarm_ptr(lp, ln)
+        end
       end
-    end
-  else
-    local pre_lines = vim.api.nvim_buf_get_lines(scanner._bufnr, start_lnum - 1, start_lnum - 1 + pre_n, false)
-    for r = 1, #pre_lines do
-      local s = pre_lines[r]
-      if #s > 0 then
-        width_mod.prewarm_ptr(ffi.cast("const uint8_t *", s), #s)
+    else
+      local pre_lines = vim.api.nvim_buf_get_lines(scanner._bufnr, 0, pre_n, false)
+      for r = 1, #pre_lines do
+        local s = pre_lines[r]
+        if #s > 0 then
+          width_mod.prewarm_ptr(ffi.cast("const uint8_t *", s), #s)
+        end
       end
     end
   end
@@ -894,7 +858,6 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
   local first_bidx = math.floor((start_lnum - 1) / CAP) + 1
   local blocks = store.blocks
   local jobs = p.jobs
-  local nworkers = p.nworkers
   local bufnr = scanner._bufnr
 
   local repair = {}
@@ -934,7 +897,7 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
       block.ncomment = 0
     else
       block.uniform_nf = nil
-      local lines = materialize_lazy_block(block)
+      local lines = materialize_block(block)
       local nf_arr = j.nf
       local kind_arr = j.kind
       local bn = block.n
@@ -1071,9 +1034,11 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
     local blk_end = math.min(slice_end, blk_start + CAP - 1)
     if repair[bidx] then
       if repaired_end < blk_end then
-        local cur_start = math.max(blk_start, repaired_end + 1)
-        local next_line = scanner:scan_bulk_range(cur_start, blk_end, total_lines, store, bptr)
-        repaired_end = next_line - 1
+        local cur = math.max(blk_start, repaired_end + 1)
+        while cur <= blk_end do
+          cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
+        end
+        repaired_end = cur - 1
       end
     elseif repaired_end >= blk_start then
       -- An earlier multiline seam spilled into this already-committed block.
