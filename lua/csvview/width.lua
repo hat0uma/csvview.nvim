@@ -210,7 +210,7 @@ function M.field_width_ptr(p, s, e, from_memline)
   return w
 end
 
---- Pre-learn any unknown BMP codepoints in a line buffer (called on main thread before native worker threads).
+--- Pre-learn any unknown BMP codepoints in a line buffer (called on main thread before parallel worker threads).
 ---@param p ffi.cdata* const uint8_t*
 ---@param n integer
 function M.prewarm_ptr(p, n)

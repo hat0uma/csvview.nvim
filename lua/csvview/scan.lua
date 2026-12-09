@@ -11,6 +11,7 @@ local ensure_bmax = Store.ensure_bmax
 local holder_set = Store.holder_set
 local materialize_lazy_block = Store.materialize_lazy_block
 local reset_block_bmax = Store.reset_block_bmax
+local ml_get_buf = buf_reader.get_fn
 local cast = ffi.cast
 local u8ptr_t = ffi.typeof("const uint8_t *")
 
@@ -154,16 +155,20 @@ function M.new(opts, parser, bufnr)
   -- 0 = normal printable ASCII, 1 = delim_first, 2 = quote_byte, 3 = control (<0x20 or >=0x7f)
   -- Quote check has higher priority than delimiter check (matches Parser:parse_record).
   local cls = ffi.new("uint8_t[256]")
+  local cls_nul = ffi.new("uint8_t[256]")
   for b = 0, 255 do
+    local k
     if b == quote_byte then
-      cls[b] = 2
+      k = 2
     elseif b == delim_first then
-      cls[b] = 1
+      k = 1
     elseif b < 0x20 or b >= 0x7F then
-      cls[b] = 3
+      k = 3
     else
-      cls[b] = 0
+      k = 0
     end
+    cls[b] = k
+    cls_nul[b] = b == 0 and 4 or k
   end
 
   local delim_ffi = ffi.new("uint8_t[?]", delim_len)
@@ -193,19 +198,27 @@ function M.new(opts, parser, bufnr)
 
   local delim_has_nul = parser._delim_str:find("\0", 1, true) ~= nil
   local is_buffer_source = getmetatable(parser._source) == require("csvview.parser").BufferSource
+  local allow_memline = buf_reader.available and is_buffer_source and not delim_has_nul
 
   local obj = setmetatable({
     _bufnr = bufnr,
     _parser = parser,
     _source = parser._source,
     _is_buffer_source = is_buffer_source,
-    _allow_memline = buf_reader.available and is_buffer_source and not delim_has_nul,
+    _allow_memline = allow_memline,
+    _use_nul_fast = allow_memline
+      and delim_len == 1
+      and quote_byte ~= 0
+      and delim_first ~= 0
+      and standard_comment
+      and not has_empty_comment,
     _quote_byte = quote_byte,
     _delim_first = delim_first,
     _delim_len = delim_len,
     _delim_ffi = delim_ffi,
     _delim_str = parser._delim_str,
     _cls = cls,
+    _cls_nul = cls_nul,
     _custom_is_comment = not standard_comment and parser._is_comment_line or nil,
     _comment_lines = standard_comment and opts.parser.comment_lines or nil,
     _comment_prefixes = comment_prefixes,
@@ -418,6 +431,138 @@ function Scanner:_scan_line_fold(p, n, from_memline, in_quote, skipped, block, s
     holder_set(block, slot)
   end
   return nf, inq
+end
+
+--- Fast NUL-sentinel single-line fold for memline pointers (single-byte delimiter, non-empty line, in_quote=false).
+--- Avoids `ml_get_buf_len` and eliminates the `i < n` loop condition on every byte.
+function Scanner:_scan_line_fold_ml(p, block, slot)
+  local cls = self._cls_nul
+  local Q = self._quote_byte
+
+  local col = 1
+  local nf = 0
+  local s = 0
+  local i = 0
+  local hi = false
+  local inq = false
+
+  if block.bmax_cap == 0 then
+    ensure_bmax(block, 32)
+  end
+  local bmax = block.bmax
+  local bmax_cap = block.bmax_cap
+  local bnc = block.bnc
+  local is_holder = false
+
+  while true do
+    local k = cls[p[i]]
+    while k == 0 do
+      i = i + 1
+      k = cls[p[i]]
+    end
+    if k == 4 then
+      break
+    elseif inq then
+      if k == 2 then
+        if p[i + 1] == Q then
+          i = i + 2
+        else
+          inq = false
+          i = i + 1
+        end
+      else
+        if k == 3 then
+          hi = true
+        end
+        i = i + 1
+      end
+    elseif k == 1 then
+      local w = hi and field_width_ptr(p, s, i, true) or (i - s)
+      if col > bmax_cap then
+        ensure_bmax(block, col)
+        bmax = block.bmax
+        bmax_cap = block.bmax_cap
+      end
+      if col > bnc then
+        bnc = col
+      end
+      local cur = bmax[col - 1]
+      if w >= cur then
+        if w > cur then
+          bmax[col - 1] = w
+        end
+        is_holder = true
+      end
+      nf = nf + 1
+      col = col + 1
+      i = i + 1
+      s = i
+      hi = false
+    elseif k == 2 then
+      inq = true
+      i = i + 1
+    else
+      hi = true
+      i = i + 1
+    end
+  end
+
+  local w = hi and field_width_ptr(p, s, i, true) or (i - s)
+  if col > bmax_cap then
+    ensure_bmax(block, col)
+    bmax = block.bmax
+  end
+  if col > bnc then
+    bnc = col
+  end
+  local cur = bmax[col - 1]
+  if w >= cur then
+    if w > cur then
+      bmax[col - 1] = w
+    end
+    is_holder = true
+  end
+  nf = nf + 1
+
+  block.bnc = bnc
+  if is_holder then
+    holder_set(block, slot)
+  end
+  return nf, inq
+end
+
+--- Check if a NUL-terminated non-empty memline pointer matches any configured comment prefix.
+function Scanner:_is_comment_ml(lnum, p)
+  local cl = self._comment_lines
+  if cl and lnum <= cl then
+    return true
+  end
+  local nc = self._ncomments
+  if nc == 0 then
+    return false
+  end
+  local b0 = p[0]
+  local firsts = self._comment_firsts
+  local lens = self._comment_lens
+  local ptrs = self._comment_ptrs
+  for k = 1, nc do
+    if b0 == firsts[k] then
+      local plen = lens[k]
+      local cp = ptrs[k]
+      local match = true
+      for j = 1, plen - 1 do
+        local pb = p[j]
+        if pb == 0 or pb ~= cp[j] then
+          match = false
+          break
+        end
+      end
+      if match then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 --- Scan a single line into `self._ml_widths` (starting at `w_offset`), without touching `block` yet.
@@ -645,14 +790,25 @@ function Scanner:scan_bulk_range(start_lnum, chunk_end, total_lines, store, bptr
         local uniform = true
         local uniform_nf = -1
         local slot = 0
+        local use_nul = bptr ~= nil and self._use_nul_fast and ml_get_buf ~= nil
         while slot < bn do
           local cur_lnum = lnum + slot
-          local p, n, from_ml = self:_get_line_ptr(cur_lnum, bptr)
-          if p == nil or n == 0 or self:is_comment_ptr(cur_lnum, p, n) then
-            uniform = false
-            break
+          local nf, open_quote
+          if use_nul then
+            local p = ml_get_buf(bptr, cur_lnum)
+            if p == nil or p[0] == 0 or self:_is_comment_ml(cur_lnum, p) then
+              uniform = false
+              break
+            end
+            nf, open_quote = self:_scan_line_fold_ml(p, block, slot)
+          else
+            local p, n, from_ml = self:_get_line_ptr(cur_lnum, bptr)
+            if p == nil or n == 0 or self:is_comment_ptr(cur_lnum, p, n) then
+              uniform = false
+              break
+            end
+            nf, open_quote = self:_scan_line_fold(p, n, from_ml, false, 0, block, slot)
           end
-          local nf, open_quote = self:_scan_line_fold(p, n, from_ml, false, 0, block, slot)
           if open_quote then
             -- This line opened a multiline quote; roll back uniformity and let scan_record handle it cleanly.
             uniform = false

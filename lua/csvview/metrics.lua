@@ -4,7 +4,7 @@ local Scanner = require("csvview.scan")
 local Store = require("csvview.store")
 local bit = require("bit")
 local buf_reader = require("csvview.buf_reader")
-local native = require("csvview.native")
+local parallel_scan = require("csvview.parallel_scan")
 local scheduler = require("csvview.scheduler")
 local width_mod = require("csvview.width")
 
@@ -12,7 +12,7 @@ local band = bit.band
 local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
 local BULK_BATCH_LINES = Store.CAP * 16
-local NATIVE_SLICE_LINES = Store.CAP * 256
+local PARALLEL_SLICE_LINES = Store.CAP * 256
 
 local function find_max_row(metrics, col, width)
   local store = metrics._store
@@ -283,32 +283,40 @@ function Metrics:step(units, budget_ns)
 
   local remaining = math.max(1, units)
   if self._bulk and budget_ns and budget_ns > 0 and units >= 50 then
-    -- Chunked native SIMD pipeline: works for arbitrary file sizes (including millions of lines)
-    -- while staying within the scheduler frame budget.
+    -- Chunked Pure LuaJIT uv.new_thread parallel pipeline: works for arbitrary file sizes
+    -- (including millions of lines) while staying within the scheduler frame budget.
     local q = queue[1]
-    if native.available and bptr ~= nil and q and store._uniform and (q.s - 1) % Store.CAP == 0 then
+    if parallel_scan.available and q and store._uniform then
       local avail = q.e - q.s + 1
-      local is_tail = q.s + avail - 1 == total_lines
-      if is_tail or avail >= Store.CAP then
-        local slice_rows = math.min(avail, NATIVE_SLICE_LINES)
-        if q.s + slice_rows - 1 < total_lines then
-          slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
-        end
-        if slice_rows > 0 then
-          local scanned = native.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines)
-          if scanned and scanned > 0 then
-            q.orig_s = q.orig_s or q.s
-            q.s = q.s + scanned
-            if q.s > q.e then
-              self._changed[#self._changed + 1] = { s = q.orig_s, e = q.s - 1 }
-              table.remove(queue, 1)
+      if (q.s - 1) % Store.CAP == 0 then
+        local is_tail = q.s + avail - 1 == total_lines
+        if avail >= parallel_scan.min_lines or (q.orig_s and (is_tail or avail >= Store.CAP)) then
+          local slice_rows = math.min(avail, PARALLEL_SLICE_LINES)
+          if q.s + slice_rows - 1 < total_lines then
+            slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
+          end
+          if slice_rows > 0 then
+            local scanned = parallel_scan.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines)
+            if scanned and scanned > 0 then
+              q.orig_s = q.orig_s or q.s
+              q.s = q.s + scanned
+              if q.s > q.e then
+                self._changed[#self._changed + 1] = { s = q.orig_s, e = q.s - 1 }
+                table.remove(queue, 1)
+              end
+              return #queue == 0
             end
-            return #queue == 0
           end
         end
+      elseif avail >= parallel_scan.min_lines then
+        -- Finish just the remainder of this partial block so the next step realigns on Store.CAP.
+        local to_boundary = Store.CAP - ((q.s - 1) % Store.CAP)
+        remaining = math.max(1, to_boundary)
       end
     end
-    remaining = math.max(remaining, BULK_BATCH_LINES)
+    if remaining == math.max(1, units) then
+      remaining = math.max(remaining, BULK_BATCH_LINES)
+    end
   end
 
   local on_open_quote = nil
