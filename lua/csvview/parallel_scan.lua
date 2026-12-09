@@ -1,908 +1,71 @@
+local ScanWorker = require("csvview.scan_worker")
 local Store = require("csvview.store")
+local WorkerPool = require("csvview.worker_pool")
 local buf_reader = require("csvview.buf_reader")
 local ffi = require("ffi")
 local width_mod = require("csvview.width")
 
 local C = ffi.C
 local CAP = Store.CAP
-local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
-local TERMINATED, PLACEHOLDER = Store.TERMINATED, Store.PLACEHOLDER
+local COMMENT, SINGLE, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_CONT
+local PLACEHOLDER = Store.PLACEHOLDER
 local ensure_bmax = Store.ensure_bmax
 local holder_set = Store.holder_set
 local materialize_block = Store.materialize_block
 local reset_block_bmax = Store.reset_block_bmax
+local ptr_to_u64 = WorkerPool.ptr_to_u64
 local uv = vim.uv
 
-local IS_WIN = ffi.os == "Windows"
 local INITIAL_SLOT_CAP = CAP * 256
 local INITIAL_BMAX_CAP = 64
-local TWO32 = ffi.new("uint64_t", 4294967296)
-local EINTR = 4
-local POLLIN = 1
 
--- Keep strong module reference so LuaJIT GC cannot collect the shared width table while workers exist.
+-- Keep a strong module reference so LuaJIT GC cannot collect the shared width table while workers exist.
 local width_table_ref = width_mod.table
+local ml_get_buf = buf_reader.get_fn
+local ml_get_buf_len = buf_reader.len_fn
+
+pcall(
+  ffi.cdef,
+  [[
+  void *malloc(size_t size);
+  void *realloc(void *ptr, size_t size);
+  void free(void *ptr);
+  void *memchr(const void *s, int c, size_t n);
+]]
+)
+
+---@class CsvView.ParallelScan.SlotBuffers
+---@field data ffi.cdata*? uint8_t* packed NUL-terminated line buffer
+---@field cap integer allocated byte capacity of `data`
+
+---@class CsvView.ParallelScan.ReconcileState
+---@field spec_inq table<integer, integer> 0-based bidx -> speculated start quote state (0 or 1)
+---@field end_inq table<integer, integer> 0-based bidx -> ending quote state (0 or 1)
+---@field prefix_rows table<integer, integer> 0-based bidx -> number of leading lines belonging to open quote
+---@field suffix_start table<integer, integer> 0-based bidx -> first row index of trailing cross-block record
+---@field force_repair table<integer, boolean> 0-based bidx -> true if block must be scanned on main thread
+---@field slow_rows table<integer, integer[]> 0-based bidx -> 0-based row slots requiring main-thread width scan
 
 local M = {
-  available = false,
+  available = WorkerPool.available,
   min_lines = CAP * 4,
 }
 
-local k32 = nil
-
-local JOB_CDEF = [[
-  typedef struct {
-    uint64_t sync_go;
-    uint64_t sync_done;
-    uint64_t cw_ptr;
-    uint64_t data_ptr;
-    uint64_t bmax_ptr;
-    uint64_t comment_ptr;
-    uint32_t data_cap;
-    uint32_t bmax_cap;
-    uint32_t nrows;
-    uint32_t start_lnum;
-    uint32_t comment_lines;
-    uint32_t ncomments;
-    uint32_t block_idx;
-    uint32_t max_lookahead;
-    uint32_t expected_ncols;
-    uint8_t delim;
-    uint8_t quote;
-    uint8_t stop;
-    uint8_t uniform;
-    uint8_t oom;
-    uint8_t had_error;
-    uint8_t spec_inq;
-    uint8_t end_inq;
-    uint32_t prefix_rows;
-    uint32_t suffix_start;
-    uint32_t uniform_nf;
-    uint32_t nc;
-    uint32_t slow_count;
-    uint32_t holders[32];
-    uint16_t slow_rows[1024];
-    uint32_t nf[1024];
-    int32_t aux[1024];
-    int32_t skipped[1024];
-    uint8_t kind[1024];
-    uint8_t flags[1024];
-  } CsvViewLuaWorkerJob;
-]]
-
-local function init()
-  if not (uv and type(uv.new_thread) == "function" and type(uv.thread_join) == "function") then
-    return false
-  end
-
-  local ok = pcall(ffi.cdef, [[
-    void *malloc(size_t size);
-    void *realloc(void *ptr, size_t size);
-    void free(void *ptr);
-    void *memchr(const void *s, int c, size_t n);
-  ]] .. JOB_CDEF)
-  if not ok then
-    return false
-  end
-
-  if IS_WIN then
-    local win_ok = pcall(
-      ffi.cdef,
-      [[
-      void *CreateEventA(void *attrs, int manual_reset, int initial_state, const char *name);
-      int SetEvent(void *h);
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-      uint32_t WaitForMultipleObjects(uint32_t count, void *const *handles, int wait_all, uint32_t ms);
-      int CloseHandle(void *h);
-    ]]
-    )
-    if not win_ok then
-      return false
-    end
-    local load_ok, lib = pcall(ffi.load, "kernel32")
-    if not load_ok or not lib then
-      return false
-    end
-    k32 = lib
-    local probe_ok = pcall(function()
-      local ev = k32.CreateEventA(nil, 0, 0, nil)
-      if ev == nil then
-        error("CreateEventA failed")
-      end
-      k32.CloseHandle(ev)
-    end)
-    if not probe_ok then
-      k32 = nil
-      return false
-    end
-  else
-    local posix_ok = pcall(
-      ffi.cdef,
-      [[
-      int pipe(int fds[2]);
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-      int close(int fd);
-      struct csvview_pollfd {
-        int fd;
-        short events;
-        short revents;
-      };
-      int poll(struct csvview_pollfd *fds, unsigned int nfds, int timeout);
-    ]]
-    )
-    if not posix_ok then
-      return false
-    end
-    local probe_ok = pcall(function()
-      local fds = ffi.new("int[2]")
-      if C.pipe(fds) ~= 0 then
-        error("pipe failed")
-      end
-      C.close(fds[0])
-      C.close(fds[1])
-    end)
-    if not probe_ok then
-      return false
-    end
-  end
-
-  M.available = true
-  return true
-end
-
-init()
-
-local function ptr_to_u64(p)
-  return ffi.cast("uint64_t", ffi.cast("uintptr_t", p))
-end
-
-local function u64_split(v)
-  return tonumber(v % TWO32), tonumber(v / TWO32)
-end
-
-local function retry_io(fn, fd, buf)
-  while true do
-    local r = fn(fd, buf, 1)
-    if r >= 0 or ffi.errno() ~= EINTR then
-      return r
-    end
-  end
-end
-
---- Worker thread entry point (runs in an isolated LuaJIT state via vim.uv.new_thread).
---- Implements csveee-style speculative parallel multiline parsing with per-line slow-width tracking.
---- Must NOT capture any upvalues.
-local function worker_entry(
-  job_addr_lo,
-  job_addr_hi,
-  job_cdef,
-  comment_kind,
-  single_kind,
-  ml_start_kind,
-  ml_cont_kind,
-  term_flag
-)
-  local ffi_t = require("ffi")
-  local bit_t = require("bit")
-  local band, bor, lshift, rshift = bit_t.band, bit_t.bor, bit_t.lshift, bit_t.rshift
-  local C_t = ffi_t.C
-  local is_win = ffi_t.os == "Windows"
-
-  ffi_t.cdef("void *realloc(void *ptr, size_t size);\n" .. job_cdef)
-
-  local k32_t = nil
-  local token_buf = nil
-  if is_win then
-    ffi_t.cdef([[
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-      int SetEvent(void *h);
-    ]])
-    k32_t = ffi_t.load("kernel32")
-  else
-    ffi_t.cdef([[
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-    ]])
-    token_buf = ffi_t.new("uint8_t[1]")
-  end
-
-  local two32 = ffi_t.new("uint64_t", 4294967296)
-  local addr = ffi_t.new("uint64_t", job_addr_hi) * two32 + ffi_t.new("uint64_t", job_addr_lo)
-  local job = ffi_t.cast("CsvViewLuaWorkerJob *", ffi_t.cast("uintptr_t", addr))
-  local cw = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.cw_ptr))
-
-  local go_handle = is_win and ffi_t.cast("void *", ffi_t.cast("uintptr_t", job.sync_go)) or tonumber(job.sync_go)
-  local done_handle = is_win and ffi_t.cast("void *", ffi_t.cast("uintptr_t", job.sync_done)) or tonumber(job.sync_done)
-
-  local function wait_go()
-    if is_win then
-      k32_t.WaitForSingleObject(go_handle, 0xFFFFFFFF)
-    else
-      repeat
-        local r = C_t.read(go_handle, token_buf, 1)
-      until r >= 0 or ffi_t.errno() ~= 4
-    end
-  end
-
-  local function signal_done()
-    if is_win then
-      k32_t.SetEvent(done_handle)
-    else
-      token_buf[0] = 1
-      repeat
-        local r = C_t.write(done_handle, token_buf, 1)
-      until r >= 0 or ffi_t.errno() ~= 4
-    end
-  end
-
-  local ok = pcall(function()
-    local cls = ffi_t.new("uint8_t[256]")
-    local last_d, last_q = -1, -1
-
-    local function rebuild_cls(d, q)
-      for b = 0, 255 do
-        if b == 0 then
-          cls[b] = 4
-        elseif b == q then
-          cls[b] = 2
-        elseif b == d then
-          cls[b] = 1
-        elseif b < 0x20 or b >= 0x7F then
-          cls[b] = 3
-        else
-          cls[b] = 0
-        end
-      end
-      last_d, last_q = d, q
-    end
-
-    -- Exact Tier-1 BMP UTF-8 display width from the shared width cache.
-    -- Returns >= 0 for exact width, or -1 if the row needs main-thread width resolution.
-    local function wide_worker(p, s, e)
-      local w = 0
-      local i = s
-      while i < e do
-        local b = p[i]
-        if b < 0x80 then
-          if b < 0x20 or b == 0x7F then
-            return -1
-          end
-          w = w + 1
-          i = i + 1
-        elseif b >= 0xC2 and b < 0xE0 then
-          if i + 1 >= e then
-            return -1
-          end
-          local b1 = p[i + 1]
-          if band(b1, 0xC0) ~= 0x80 then
-            return -1
-          end
-          local cp = bor(lshift(band(b, 0x1F), 6), band(b1, 0x3F))
-          local v = cw[cp]
-          if v == 0 or v == 255 then
-            return -1
-          end
-          w = w + v - 1
-          i = i + 2
-        elseif b >= 0xE0 and b < 0xF0 then
-          if i + 2 >= e then
-            return -1
-          end
-          local b1, b2 = p[i + 1], p[i + 2]
-          if band(b1, 0xC0) ~= 0x80 or band(b2, 0xC0) ~= 0x80 then
-            return -1
-          end
-          local cp = bor(lshift(band(b, 0x0F), 12), lshift(band(b1, 0x3F), 6), band(b2, 0x3F))
-          if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) then
-            return -1
-          end
-          local v = cw[cp]
-          if v == 0 or v == 255 then
-            return -1
-          end
-          w = w + v - 1
-          i = i + 3
-        else
-          return -1
-        end
-      end
-      return w
-    end
-
-    local function match_comment_prefixes(data, pos, cbuf, ncomments)
-      local o = 0
-      for _ = 1, ncomments do
-        local plen = bor(cbuf[o], lshift(cbuf[o + 1], 8))
-        o = o + 2
-        local match = true
-        for j = 0, plen - 1 do
-          local db = data[pos + j]
-          if db == 0 or db ~= cbuf[o + j] then
-            match = false
-            break
-          end
-        end
-        if match then
-          return true
-        end
-        o = o + plen
-      end
-      return false
-    end
-
-    local function grow_bmax(need)
-      local cap = job.bmax_cap
-      local ncap = cap > 0 and cap or 64
-      while ncap <= need do
-        ncap = ncap * 2
-      end
-      local old_ptr = ffi_t.cast("void *", ffi_t.cast("uintptr_t", job.bmax_ptr))
-      local new_ptr = C_t.realloc(old_ptr, ncap * 4)
-      if new_ptr == nil then
-        return nil, cap
-      end
-      local typed = ffi_t.cast("int32_t *", new_ptr)
-      for c = cap, ncap - 1 do
-        typed[c] = -1
-      end
-      job.bmax_ptr = ffi_t.cast("uint64_t", ffi_t.cast("uintptr_t", new_ptr))
-      job.bmax_cap = ncap
-      return typed, ncap
-    end
-
-    -- Structure-only line scan (no widths) for the csveee speculative start-state oracle.
-    local function probe_line_struct(data, pos, q, inq)
-      local i = pos
-      local nf = 0
-      if not inq and data[i] == 0 then
-        return 0, false, i + 1
-      end
-      while true do
-        local k = cls[data[i]]
-        while k == 0 do
-          i = i + 1
-          k = cls[data[i]]
-        end
-        if k == 4 then
-          return nf + 1, inq, i + 1
-        elseif inq then
-          if k == 2 then
-            if data[i + 1] == q then
-              i = i + 2
-            else
-              inq = false
-              i = i + 1
-            end
-          else
-            i = i + 1
-          end
-        elseif k == 1 then
-          nf = nf + 1
-          i = i + 1
-        elseif k == 2 then
-          inq = true
-          i = i + 1
-        else
-          i = i + 1
-        end
-      end
-    end
-
-    local function score_outside(data, row, pos, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
-      local score = 0
-      local recs = 0
-      while row < nrows and recs < 3 do
-        if
-          (comment_lines > 0 and start_lnum + row <= comment_lines)
-          or (ncomments > 0 and data[pos] ~= 0 and match_comment_prefixes(data, pos, cbuf, ncomments))
-        then
-          while data[pos] ~= 0 do
-            pos = pos + 1
-          end
-          pos = pos + 1
-          row = row + 1
-        else
-          local nf, inq, npos = probe_line_struct(data, pos, q, false)
-          pos = npos
-          row = row + 1
-          if nf > 0 then
-            if not inq then
-              recs = recs + 1
-              score = score + (nf == exp_cols and 2 or -1)
-            else
-              local tot_cols = nf
-              local depth = 0
-              local term = true
-              while inq do
-                if depth >= max_la or row >= nrows then
-                  term = false
-                  break
-                end
-                local nf_k, still_inq, np = probe_line_struct(data, pos, q, true)
-                pos = np
-                row = row + 1
-                depth = depth + 1
-                tot_cols = tot_cols + (nf_k - 1)
-                inq = still_inq
-              end
-              recs = recs + 1
-              score = score + ((term and tot_cols == exp_cols) and 2 or -1)
-            end
-          end
-        end
-      end
-      return score
-    end
-
-    -- Speculate start_inq (0 = outside quote, 1 = inside quote) via 2-state record arity oracle.
-    local function speculate_start(data, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
-      if start_lnum == 1 or exp_cols <= 0 then
-        return 0, 0, 0
-      end
-      local is_cmt0 = (comment_lines > 0 and start_lnum <= comment_lines)
-        or (ncomments > 0 and data[0] ~= 0 and match_comment_prefixes(data, 0, cbuf, ncomments))
-      if not is_cmt0 then
-        local nf0, inq0 = probe_line_struct(data, 0, q, false)
-        if not inq0 and nf0 == exp_cols then
-          return 0, 0, 0
-        end
-      end
-
-      local s0 = score_outside(data, 0, 0, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
-      local r, p, inq = 0, 0, true
-      while r < nrows and r <= max_la do
-        local _, still_inq, np = probe_line_struct(data, p, q, true)
-        p = np
-        r = r + 1
-        if not still_inq then
-          inq = false
-          break
-        end
-      end
-      if inq then
-        return 0, 0, 0
-      end
-      local s1 = score_outside(data, r, p, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
-      if s1 > s0 then
-        return 1, r, p
-      end
-      return 0, 0, 0
-    end
-
-    local ml_cap = 256
-    local ml_w = ffi_t.new("int32_t[?]", ml_cap)
-    local ml_nf = ffi_t.new("uint32_t[?]", 1024)
-
-    local function ensure_ml(need)
-      if need > ml_cap then
-        while need > ml_cap do
-          ml_cap = ml_cap * 2
-        end
-        local gw = ffi_t.new("int32_t[?]", ml_cap)
-        ffi_t.copy(gw, ml_w, ffi_t.sizeof(ml_w))
-        ml_w = gw
-      end
-    end
-
-    local function scan_line_into_ml(data, pos, q, inq, w_off)
-      local i = pos
-      local s = pos
-      local hi = false
-      local nf = 0
-      while true do
-        local k = cls[data[i]]
-        while k == 0 do
-          i = i + 1
-          k = cls[data[i]]
-        end
-        if k == 4 then
-          break
-        elseif inq then
-          if k == 2 then
-            if data[i + 1] == q then
-              i = i + 2
-            else
-              inq = false
-              i = i + 1
-            end
-          else
-            if k == 3 then
-              hi = true
-            end
-            i = i + 1
-          end
-        elseif k == 1 then
-          local idx = w_off + nf
-          if idx >= ml_cap then
-            ensure_ml(idx + 1)
-          end
-          ml_w[idx] = hi and wide_worker(data, s, i) or (i - s)
-          nf = nf + 1
-          i = i + 1
-          s = i
-          hi = false
-        elseif k == 2 then
-          inq = true
-          i = i + 1
-        else
-          hi = true
-          i = i + 1
-        end
-      end
-      local idx = w_off + nf
-      if idx >= ml_cap then
-        ensure_ml(idx + 1)
-      end
-      ml_w[idx] = hi and wide_worker(data, s, i) or (i - s)
-      nf = nf + 1
-      return nf, inq, i + 1
-    end
-
-    while true do
-      wait_go()
-      if job.stop ~= 0 then
-        break
-      end
-      local d, q = job.delim, job.quote
-      if d ~= last_d or q ~= last_q then
-        rebuild_cls(d, q)
-      end
-
-      local data = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.data_ptr))
-      local bmax = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
-      local bmax_cap = job.bmax_cap
-      local cbuf = job.ncomments > 0 and ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.comment_ptr)) or nil
-      local ncomments = job.ncomments
-      local comment_lines = job.comment_lines
-      local start_lnum = job.start_lnum
-      local nrows = job.nrows
-      local max_la = job.max_lookahead
-      local exp_cols = job.expected_ncols
-      local holders = job.holders
-      local slow_rows = job.slow_rows
-      local nf_arr = job.nf
-      local aux_arr = job.aux
-      local skip_arr = job.skipped
-      local kind_arr = job.kind
-      local flag_arr = job.flags
-
-      for c = 0, bmax_cap - 1 do
-        bmax[c] = -1
-      end
-      for w = 0, 31 do
-        holders[w] = 0
-      end
-
-      local spec_inq, row, pos =
-        speculate_start(data, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
-      local prefix_rows = row
-      local suffix_start = nrows
-      local end_inq = 0
-      local nc = 0
-      local uniform = spec_inq == 0 and 1 or 0
-      local uniform_nf = -1
-      local slow_count = 0
-      local oom = 0
-
-      while row < nrows do
-        local is_cmt = false
-        if comment_lines > 0 and start_lnum + row <= comment_lines then
-          is_cmt = true
-        elseif ncomments > 0 and data[pos] ~= 0 then
-          is_cmt = match_comment_prefixes(data, pos, cbuf, ncomments)
-        end
-
-        if is_cmt then
-          kind_arr[row] = comment_kind
-          nf_arr[row] = 0
-          aux_arr[row] = 0
-          skip_arr[row] = 0
-          flag_arr[row] = 0
-          uniform = 0
-          while data[pos] ~= 0 do
-            pos = pos + 1
-          end
-          pos = pos + 1
-          row = row + 1
-        elseif data[pos] == 0 then
-          kind_arr[row] = single_kind
-          nf_arr[row] = 0
-          aux_arr[row] = 0
-          skip_arr[row] = 0
-          flag_arr[row] = term_flag
-          uniform = 0
-          pos = pos + 1
-          row = row + 1
-        else
-          -- Fast 1-pass inline scan for line `row` (zero ml_w buffering for single-line rows!).
-          local col = 0
-          local s = pos
-          local i = pos
-          local hi = false
-          local inq = false
-          local is_holder = false
-          local row_slow = false
-
-          while true do
-            local k = cls[data[i]]
-            while k == 0 do
-              i = i + 1
-              k = cls[data[i]]
-            end
-            if k == 4 then
-              break
-            elseif inq then
-              if k == 2 then
-                if data[i + 1] == q then
-                  i = i + 2
-                else
-                  inq = false
-                  i = i + 1
-                end
-              else
-                if k == 3 then
-                  hi = true
-                end
-                i = i + 1
-              end
-            elseif k == 1 then
-              local w = hi and wide_worker(data, s, i) or (i - s)
-              if col >= bmax_cap then
-                bmax, bmax_cap = grow_bmax(col)
-                if bmax == nil then
-                  oom = 1
-                  break
-                end
-              end
-              if w >= 0 then
-                local cur = bmax[col]
-                if w >= cur then
-                  if w > cur then
-                    bmax[col] = w
-                  end
-                  is_holder = true
-                end
-              else
-                row_slow = true
-              end
-              col = col + 1
-              i = i + 1
-              s = i
-              hi = false
-            elseif k == 2 then
-              inq = true
-              i = i + 1
-            else
-              hi = true
-              i = i + 1
-            end
-          end
-
-          if oom ~= 0 then
-            break
-          end
-
-          -- Finalize last field on this line
-          local w = hi and wide_worker(data, s, i) or (i - s)
-          if col >= bmax_cap then
-            bmax, bmax_cap = grow_bmax(col)
-            if bmax == nil then
-              oom = 1
-              break
-            end
-          end
-          if w >= 0 then
-            local cur = bmax[col]
-            if w >= cur then
-              if w > cur then
-                bmax[col] = w
-              end
-              is_holder = true
-            end
-          else
-            row_slow = true
-          end
-
-          local nf0 = col + 1
-          if nf0 > nc then
-            nc = nf0
-          end
-          pos = i + 1
-
-          if not inq then
-            if is_holder then
-              local wi = rshift(row, 5)
-              holders[wi] = bor(holders[wi], lshift(1, band(row, 31)))
-            end
-            if row_slow then
-              slow_rows[slow_count] = row
-              slow_count = slow_count + 1
-            end
-            kind_arr[row] = single_kind
-            nf_arr[row] = nf0
-            aux_arr[row] = 0
-            skip_arr[row] = 0
-            flag_arr[row] = term_flag
-            if uniform_nf == -1 then
-              uniform_nf = nf0
-            elseif nf0 ~= uniform_nf then
-              uniform = 0
-            end
-            row = row + 1
-          else
-            uniform = 0
-            local rec_start = row
-            ml_nf[0] = nf0
-            local w_used = 0
-            local rel = 0
-            local terminated = true
-            local crossed = false
-
-            while true do
-              if rel >= max_la then
-                terminated = false
-                break
-              end
-              if rec_start + rel + 1 >= nrows then
-                crossed = true
-                break
-              end
-              rel = rel + 1
-              local nf_k, still_inq, np = scan_line_into_ml(data, pos, q, true, w_used)
-              pos = np
-              ml_nf[rel] = nf_k
-              w_used = w_used + nf_k
-              if not still_inq then
-                break
-              end
-            end
-
-            if crossed then
-              suffix_start = rec_start
-              end_inq = 1
-              break
-            end
-
-            -- Commit rec_start (widths already folded above; set holder/slow now that record didn't cross!)
-            if is_holder then
-              local wi = rshift(rec_start, 5)
-              holders[wi] = bor(holders[wi], lshift(1, band(rec_start, 31)))
-            end
-            if row_slow then
-              slow_rows[slow_count] = rec_start
-              slow_count = slow_count + 1
-            end
-            local fl = terminated and term_flag or 0
-            kind_arr[rec_start] = rel > 0 and ml_start_kind or single_kind
-            nf_arr[rec_start] = nf0
-            aux_arr[rec_start] = rel
-            skip_arr[rec_start] = 0
-            flag_arr[rec_start] = fl
-
-            local w_off = 0
-            local sk = nf0 > 1 and (nf0 - 1) or 0
-            for k = 1, rel do
-              local rcur = rec_start + k
-              local rnf = ml_nf[k]
-              kind_arr[rcur] = ml_cont_kind
-              nf_arr[rcur] = rnf
-              aux_arr[rcur] = k
-              skip_arr[rcur] = sk
-              flag_arr[rcur] = fl
-              if rnf > 0 then
-                local max_col = sk + rnf
-                if max_col > bmax_cap then
-                  bmax, bmax_cap = grow_bmax(max_col - 1)
-                  if bmax == nil then
-                    oom = 1
-                    break
-                  end
-                end
-                if max_col > nc then
-                  nc = max_col
-                end
-                local c_holder = false
-                local c_slow = false
-                for j = 0, rnf - 1 do
-                  local cw_v = ml_w[w_off + j]
-                  if cw_v >= 0 then
-                    local c_cur = bmax[sk + j]
-                    if cw_v >= c_cur then
-                      if cw_v > c_cur then
-                        bmax[sk + j] = cw_v
-                      end
-                      c_holder = true
-                    end
-                  else
-                    c_slow = true
-                  end
-                end
-                if c_holder then
-                  local wi = rshift(rcur, 5)
-                  holders[wi] = bor(holders[wi], lshift(1, band(rcur, 31)))
-                end
-                if c_slow then
-                  slow_rows[slow_count] = rcur
-                  slow_count = slow_count + 1
-                end
-              end
-              w_off = w_off + rnf
-              sk = sk + (rnf > 1 and (rnf - 1) or 0)
-            end
-            if oom ~= 0 then
-              break
-            end
-            row = rec_start + rel + 1
-          end
-        end
-      end
-
-      job.nc = nc
-      job.uniform = (uniform ~= 0 and uniform_nf >= 0 and end_inq == 0) and 1 or 0
-      job.uniform_nf = uniform_nf >= 0 and uniform_nf or 0
-      job.spec_inq = spec_inq
-      job.end_inq = end_inq
-      job.prefix_rows = prefix_rows
-      job.suffix_start = suffix_start
-      job.slow_count = slow_count
-      job.oom = oom
-      signal_done()
-    end
-  end)
-
-  if not ok then
-    job.had_error = 1
-    signal_done()
-  end
-end
-
--- Persistent lazy worker pool (created on first large scan, cleaned up on VimLeavePre).
+---@type CsvView.WorkerPool<CsvView.ScanJob>?
 local pool = nil
-local cleanup_registered = false
+---@type table<integer, CsvView.ParallelScan.SlotBuffers>
+local slot_bufs = {}
 
 local function shutdown_pool()
-  local p = pool
-  if not p then
-    return
+  if pool then
+    pool:shutdown()
+    pool = nil
   end
-  pool = nil
-  local n = p.nworkers
-  local token = not IS_WIN and ffi.new("uint8_t[1]", 1) or nil
-
-  for w = 0, n - 1 do
-    p.jobs[w].stop = 1
-    if IS_WIN then
-      k32.SetEvent(p.go_handles[w])
-    else
-      retry_io(C.write, p.go_write_fds[w], token)
-    end
-  end
-
-  for w = 1, n do
-    pcall(uv.thread_join, p.threads[w])
-  end
-
-  for w = 0, n - 1 do
-    if IS_WIN then
-      k32.CloseHandle(p.go_handles[w])
-      k32.CloseHandle(p.done_handles[w])
-    else
-      C.close(p.go_read_fds[w])
-      C.close(p.go_write_fds[w])
-      C.close(p.done_read_fds[w])
-      C.close(p.done_write_fds[w])
-    end
-    if p.data_bufs[w] ~= nil then
-      C.free(p.data_bufs[w])
-    end
-    if p.jobs[w].bmax_ptr ~= 0 then
-      C.free(ffi.cast("void *", ffi.cast("uintptr_t", p.jobs[w].bmax_ptr)))
-    end
-  end
-  C.free(p.jobs)
+  slot_bufs = {}
 end
 
+---@param workers integer?
+---@return integer
 local function resolve_worker_count(workers)
   if workers ~= nil then
     local n = math.floor(workers)
@@ -915,41 +78,25 @@ local function resolve_worker_count(workers)
   return math.max(2, math.min(8, cpus - 1))
 end
 
+---@param nworkers integer
+---@return CsvView.WorkerPool<CsvView.ScanJob>?
 local function ensure_pool(nworkers)
-  if pool and pool.nworkers == nworkers then
+  if pool and pool:worker_count() == nworkers then
     return pool
   end
   if pool then
     shutdown_pool()
   end
 
-  local jobs_raw = C.malloc(ffi.sizeof("CsvViewLuaWorkerJob") * nworkers)
-  if jobs_raw == nil then
-    return nil
-  end
-  local jobs = ffi.cast("CsvViewLuaWorkerJob *", jobs_raw)
-  ffi.fill(jobs, ffi.sizeof("CsvViewLuaWorkerJob") * nworkers, 0)
-
-  local p = {
-    nworkers = nworkers,
-    jobs = jobs,
-    threads = {},
-    data_bufs = {},
-    data_caps = {},
-    go_handles = IS_WIN and {} or nil,
-    done_handles = IS_WIN and ffi.new("void *[?]", nworkers) or nil,
-    go_read_fds = not IS_WIN and {} or nil,
-    go_write_fds = not IS_WIN and {} or nil,
-    done_read_fds = not IS_WIN and {} or nil,
-    done_write_fds = not IS_WIN and {} or nil,
-    pollfds = not IS_WIN and ffi.new("struct csvview_pollfd[?]", nworkers) or nil,
-    token = not IS_WIN and ffi.new("uint8_t[1]") or nil,
-  }
-
   local cw_u64 = ptr_to_u64(width_table_ref)
-  local created = 0
-  local init_ok = pcall(function()
-    for w = 0, nworkers - 1 do
+  local new_bufs = {} ---@type table<integer, CsvView.ParallelScan.SlotBuffers>
+  local p = WorkerPool.new({
+    workers = nworkers,
+    job_cdef = ScanWorker.JOB_CDEF,
+    job_type = ScanWorker.JOB_TYPE,
+    worker_factory = ScanWorker.create_handler,
+    ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+    on_slot_init = function(slot)
       local data = C.malloc(INITIAL_SLOT_CAP)
       local bmax = C.malloc(INITIAL_BMAX_CAP * 4)
       if data == nil or bmax == nil then
@@ -961,140 +108,63 @@ local function ensure_pool(nworkers)
         end
         error("malloc failed")
       end
-
-      if IS_WIN then
-        local go_ev = k32.CreateEventA(nil, 0, 0, nil)
-        local done_ev = k32.CreateEventA(nil, 0, 0, nil)
-        if go_ev == nil or done_ev == nil then
-          if go_ev ~= nil then
-            k32.CloseHandle(go_ev)
-          end
-          if done_ev ~= nil then
-            k32.CloseHandle(done_ev)
-          end
-          C.free(data)
-          C.free(bmax)
-          error("CreateEventA failed")
-        end
-        p.go_handles[w] = go_ev
-        p.done_handles[w] = done_ev
-        jobs[w].sync_go = ptr_to_u64(go_ev)
-        jobs[w].sync_done = ptr_to_u64(done_ev)
-      else
-        local go_fds = ffi.new("int[2]")
-        local done_fds = ffi.new("int[2]")
-        if C.pipe(go_fds) ~= 0 then
-          C.free(data)
-          C.free(bmax)
-          error("pipe failed")
-        end
-        if C.pipe(done_fds) ~= 0 then
-          C.close(go_fds[0])
-          C.close(go_fds[1])
-          C.free(data)
-          C.free(bmax)
-          error("pipe failed")
-        end
-        p.go_read_fds[w] = go_fds[0]
-        p.go_write_fds[w] = go_fds[1]
-        p.done_read_fds[w] = done_fds[0]
-        p.done_write_fds[w] = done_fds[1]
-        p.pollfds[w].fd = done_fds[0]
-        p.pollfds[w].events = POLLIN
-        p.pollfds[w].revents = 0
-        jobs[w].sync_go = go_fds[0]
-        jobs[w].sync_done = done_fds[1]
+      local typed_data = ffi.cast("uint8_t *", data)
+      new_bufs[slot.id] = { data = typed_data, cap = INITIAL_SLOT_CAP }
+      slot.job.cw_ptr = cw_u64
+      slot.job.data_ptr = ptr_to_u64(typed_data)
+      slot.job.data_cap = INITIAL_SLOT_CAP
+      slot.job.bmax_ptr = ptr_to_u64(bmax)
+      slot.job.bmax_cap = INITIAL_BMAX_CAP
+    end,
+    ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+    on_slot_free = function(slot)
+      local sb = new_bufs[slot.id]
+      if sb and sb.data ~= nil then
+        C.free(sb.data)
+        sb.data = nil
       end
-
-      p.data_bufs[w] = ffi.cast("uint8_t *", data)
-      p.data_caps[w] = INITIAL_SLOT_CAP
-      jobs[w].cw_ptr = cw_u64
-      jobs[w].data_ptr = ptr_to_u64(data)
-      jobs[w].data_cap = INITIAL_SLOT_CAP
-      jobs[w].bmax_ptr = ptr_to_u64(bmax)
-      jobs[w].bmax_cap = INITIAL_BMAX_CAP
-      jobs[w].stop = 0
-      jobs[w].had_error = 0
-
-      local lo, hi = u64_split(ptr_to_u64(jobs + w))
-      p.threads[w + 1] = uv.new_thread(worker_entry, lo, hi, JOB_CDEF, COMMENT, SINGLE, ML_START, ML_CONT, TERMINATED)
-      created = w + 1
-    end
-  end)
-
-  if not init_ok then
-    p.nworkers = created
-    pool = p
-    shutdown_pool()
+      if slot.job.bmax_ptr ~= 0 then
+        C.free(ffi.cast("void *", ffi.cast("uintptr_t", slot.job.bmax_ptr)))
+        slot.job.bmax_ptr = 0
+      end
+    end,
+  })
+  if not p then
     M.available = false
     return nil
   end
-
   pool = p
-  if not cleanup_registered then
-    cleanup_registered = true
-    vim.api.nvim_create_autocmd("VimLeavePre", {
-      once = true,
-      callback = shutdown_pool,
-    })
-  end
+  slot_bufs = new_bufs
   return pool
 end
 
-local function ensure_slot_cap(p, w, need)
-  if need <= p.data_caps[w] then
-    return p.data_bufs[w]
+---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+---@param need integer
+---@return ffi.cdata*?
+local function ensure_slot_data_cap(slot, need)
+  local sb = slot_bufs[slot.id]
+  if need <= sb.cap then
+    return sb.data
   end
-  local ncap = p.data_caps[w]
+  local ncap = sb.cap
   while ncap < need do
     ncap = ncap * 2
   end
-  local grown = C.realloc(p.data_bufs[w], ncap)
+  local grown = C.realloc(sb.data, ncap)
   if grown == nil then
     return nil
   end
   local typed = ffi.cast("uint8_t *", grown)
-  p.data_bufs[w] = typed
-  p.data_caps[w] = ncap
-  p.jobs[w].data_ptr = ptr_to_u64(typed)
-  p.jobs[w].data_cap = ncap
+  sb.data = typed
+  sb.cap = ncap
+  slot.job.data_ptr = ptr_to_u64(typed)
+  slot.job.data_cap = ncap
   return typed
 end
 
-local function signal_worker(p, w)
-  if IS_WIN then
-    k32.SetEvent(p.go_handles[w])
-  else
-    p.token[0] = 1
-    retry_io(C.write, p.go_write_fds[w], p.token)
-  end
-end
-
-local function wait_any_worker(p)
-  if IS_WIN then
-    local res = k32.WaitForMultipleObjects(p.nworkers, p.done_handles, 0, 0xFFFFFFFF)
-    return res < p.nworkers and res or -1
-  end
-  local n = p.nworkers
-  local pfds = p.pollfds
-  while true do
-    for w = 0, n - 1 do
-      pfds[w].revents = 0
-    end
-    local r = C.poll(pfds, n, -1)
-    if r > 0 then
-      for w = 0, n - 1 do
-        if pfds[w].revents ~= 0 then
-          retry_io(C.read, p.done_read_fds[w], p.token)
-          return w
-        end
-      end
-    elseif r < 0 and ffi.errno() ~= EINTR then
-      return -1
-    end
-  end
-end
-
+---@param scanner CsvView.Scanner
+---@return ffi.cdata*? buf
+---@return integer ncomments `-1` on allocation failure
 local function pack_comment_prefixes(scanner)
   local nc = scanner._ncomments
   if nc == 0 then
@@ -1124,6 +194,10 @@ local function pack_comment_prefixes(scanner)
 end
 
 --- Infer the typical logical column count from the first non-comment, non-empty record.
+---@param scanner CsvView.Scanner
+---@param bptr ffi.cdata*?
+---@param total_lines integer
+---@return integer
 local function infer_expected_ncols(scanner, bptr, total_lines)
   local limit = math.min(64, total_lines)
   local lnum = 1
@@ -1155,11 +229,363 @@ local function infer_expected_ncols(scanner, bptr, total_lines)
   return 0
 end
 
-local ml_get_buf = buf_reader.get_fn
-local ml_get_buf_len = buf_reader.len_fn
+--- Pre-warm the BMP width table on the first slice (up to 256 lines) and learn expected column count.
+---@param scanner CsvView.Scanner
+---@param bptr ffi.cdata*?
+---@param nrows integer
+---@param total_lines integer
+local function prewarm_first_slice(scanner, bptr, nrows, total_lines)
+  local pre_n = math.min(256, nrows)
+  if bptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
+    for r = 0, pre_n - 1 do
+      local lp = ml_get_buf(bptr, 1 + r)
+      local ln = ml_get_buf_len(bptr, 1 + r)
+      if lp ~= nil and ln > 0 then
+        width_mod.prewarm_ptr(lp, ln)
+      end
+    end
+  else
+    local pre_lines = vim.api.nvim_buf_get_lines(scanner._bufnr, 0, pre_n, false)
+    for r = 1, #pre_lines do
+      local s = pre_lines[r]
+      if #s > 0 then
+        width_mod.prewarm_ptr(ffi.cast("const uint8_t *", s), #s)
+      end
+    end
+  end
+  scanner._expected_ncols = infer_expected_ncols(scanner, bptr, total_lines)
+end
 
---- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` using Pure LuaJIT
---- `vim.uv.new_thread` workers with csveee-style speculative multiline parsing and commit directly into `store`.
+--- Pack one block of up to `Store.CAP` lines into `slot`'s shared line buffer and populate job inputs.
+--- Returns `false` if the block could not be packed (OOM or embedded NUL in Lua string) and must be repaired.
+---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+---@param scanner CsvView.Scanner
+---@param bptr ffi.cdata*?
+---@param start_lnum integer
+---@param nrows integer
+---@param bidx integer 0-based block index within this slice
+---@param cbuf_u64 ffi.cdata*
+---@param ncomments integer
+---@param expected_ncols integer
+---@return boolean packed
+local function prepare_block_job(slot, scanner, bptr, start_lnum, nrows, bidx, cbuf_u64, ncomments, expected_ncols)
+  local blk_start = start_lnum + bidx * CAP
+  local bn = math.min(CAP, nrows - bidx * CAP)
+  local sb = slot_bufs[slot.id]
+  local dst = sb.data
+  if dst == nil then
+    return false
+  end
+  local cap = sb.cap
+  local used = 0
+
+  if bptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
+    for r = 0, bn - 1 do
+      local lnum = blk_start + r
+      local lp = ml_get_buf(bptr, lnum)
+      local ln = ml_get_buf_len(bptr, lnum)
+      local need = used + ln + 1
+      if need > cap then
+        local grown = ensure_slot_data_cap(slot, need)
+        if grown == nil then
+          return false
+        end
+        dst = grown
+        cap = sb.cap
+      end
+      ffi.copy(dst + used, lp, ln + 1)
+      used = need
+    end
+  else
+    local chunk = vim.api.nvim_buf_get_lines(scanner._bufnr, blk_start - 1, blk_start - 1 + bn, false)
+    for r = 1, bn do
+      local str = chunk[r] or ""
+      local ln = #str
+      if ln > 0 and C.memchr(str, 0, ln) ~= nil then
+        -- Embedded NUL in Lua string cannot use NUL-sentinel worker; repair block via exact Scanner.
+        return false
+      end
+      local need = used + ln + 1
+      if need > cap then
+        local grown = ensure_slot_data_cap(slot, need)
+        if grown == nil then
+          return false
+        end
+        dst = grown
+        cap = sb.cap
+      end
+      ffi.copy(dst + used, str, ln)
+      dst[used + ln] = 0
+      used = need
+    end
+  end
+
+  local j = slot.job
+  j.nrows = bn
+  j.start_lnum = blk_start
+  j.comment_lines = scanner._comment_lines or 0
+  j.comment_ptr = cbuf_u64
+  j.ncomments = ncomments
+  j.block_idx = bidx
+  j.max_lookahead = scanner._max_lookahead
+  j.expected_ncols = expected_ncols
+  j.delim = scanner._delim_first
+  j.quote = scanner._quote_byte
+  return true
+end
+
+--- Commit a completed worker block directly into `store.blocks` and record metadata for boundary reconciliation.
+---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+---@param store CsvView.Store
+---@param first_bidx integer 1-based Store block index of `bidx = 0`
+---@param state CsvView.ParallelScan.ReconcileState
+local function harvest_block(slot, store, first_bidx, state)
+  local j = slot.job
+  local bidx = j.block_idx
+  state.spec_inq[bidx] = j.spec_inq
+  state.end_inq[bidx] = j.end_inq
+  state.prefix_rows[bidx] = j.prefix_rows
+  state.suffix_start[bidx] = j.suffix_start
+  if j.oom ~= 0 then
+    state.force_repair[bidx] = true
+    return
+  end
+
+  local block = store.blocks[first_bidx + bidx]
+  local nc = j.nc
+  if nc > 0 then
+    ensure_bmax(block, nc)
+    local bmax_src = ffi.cast("const int32_t *", ffi.cast("uintptr_t", j.bmax_ptr))
+    ffi.copy(block.bmax, bmax_src, nc * 4)
+  end
+  block.bnc = nc
+  ffi.copy(block.holders, j.holders, 128)
+  block.stale = false
+  block.all_placeholder = false
+
+  if j.uniform ~= 0 then
+    block.uniform_nf = j.uniform_nf
+    block.lines = nil
+    block.ncont = 0
+    block.ncomment = 0
+  else
+    block.uniform_nf = nil
+    local lines = materialize_block(block)
+    local pfx, sfx = j.prefix_rows, j.suffix_start
+    local nf_a, aux_a, sk_a, k_a, fl_a = j.nf, j.aux, j.skipped, j.kind, j.flags
+    local bn = block.n
+    local ncont = 0
+    local ncomment = 0
+    for r = pfx, sfx - 1 do
+      local k = k_a[r]
+      local l = lines[r]
+      l.nf = nf_a[r]
+      l.aux = aux_a[r]
+      l.skipped = sk_a[r]
+      l.kind = k
+      l.flags = fl_a[r]
+      if k == ML_CONT then
+        ncont = ncont + 1
+      elseif k == COMMENT then
+        ncomment = ncomment + 1
+      end
+    end
+    for r = 0, pfx - 1 do
+      local l = lines[r]
+      l.nf, l.aux, l.skipped, l.kind, l.flags = 0, 0, 0, SINGLE, PLACEHOLDER
+    end
+    for r = sfx, bn - 1 do
+      local l = lines[r]
+      l.nf, l.aux, l.skipped, l.kind, l.flags = 0, 0, 0, SINGLE, PLACEHOLDER
+    end
+    block.ncont = ncont
+    block.ncomment = ncomment
+    if ncont > 0 or ncomment > 0 then
+      store.ncont = store.ncont + ncont
+      store.ncomment = store.ncomment + ncomment
+      store:_dirty(first_bidx + bidx)
+    end
+  end
+
+  local sc = j.slow_count
+  if sc > 0 then
+    local list = {}
+    local sr = j.slow_rows
+    for k = 0, sc - 1 do
+      list[k + 1] = sr[k]
+    end
+    state.slow_rows[bidx] = list
+  end
+end
+
+--- Reset a mis-speculated worker block back to untouched placeholders before re-parsing on the main thread.
+---@param store CsvView.Store
+---@param store_bidx integer 1-based block index in `store.blocks`
+local function reset_speculated_block(store, store_bidx)
+  local block = store.blocks[store_bidx]
+  if block.ncont > 0 or block.ncomment > 0 then
+    store.ncont = store.ncont - block.ncont
+    store.ncomment = store.ncomment - block.ncomment
+    block.ncont = 0
+    block.ncomment = 0
+    store:_dirty(store_bidx)
+  end
+  block.lines = nil
+  block.uniform_nf = nil
+  block.all_placeholder = true
+  reset_block_bmax(block)
+end
+
+--- Compute exact display widths on the main thread for rows flagged in `slow_rows` and fold into `block.bmax`.
+---@param scanner CsvView.Scanner
+---@param block table
+---@param blk_start integer 1-based first line number of `block`
+---@param rows integer[]? 0-based row indices within `block`
+---@param bptr ffi.cdata*?
+local function fold_slow_rows(scanner, block, blk_start, rows, bptr)
+  if not rows then
+    return
+  end
+  local lines = block.lines
+  for k = 1, #rows do
+    local slot = rows[k]
+    local kind, skipped
+    if block.uniform_nf ~= nil then
+      kind, skipped = SINGLE, 0
+    else
+      local line = lines[slot]
+      kind, skipped = line.kind, line.skipped
+    end
+    local lp, ln, from_ml = scanner:_get_line_ptr(blk_start + slot, bptr)
+    if lp ~= nil then
+      local nf = scanner:_scan_line_collect(lp, ln, from_ml, kind == ML_CONT, 0)
+      local widths = scanner._ml_widths
+      local max_col = skipped + nf
+      if max_col > block.bmax_cap then
+        ensure_bmax(block, max_col)
+      end
+      if max_col > block.bnc then
+        block.bnc = max_col
+      end
+      local bmax = block.bmax
+      local is_holder = false
+      for j = 0, nf - 1 do
+        local col0 = skipped + j
+        local w = widths[j]
+        local cur = bmax[col0]
+        if w >= cur then
+          if w > cur then
+            bmax[col0] = w
+          end
+          is_holder = true
+        end
+      end
+      if is_holder then
+        holder_set(block, slot)
+      end
+    end
+  end
+end
+
+--- Scan `[from_lnum, to_lnum]` sequentially via `Scanner:scan_record` and return the final committed line number.
+---@param scanner CsvView.Scanner
+---@param store CsvView.Store
+---@param bptr ffi.cdata*?
+---@param from_lnum integer
+---@param to_lnum integer
+---@param total_lines integer
+---@return integer last_lnum
+local function repair_lines(scanner, store, bptr, from_lnum, to_lnum, total_lines)
+  local cur = from_lnum
+  while cur <= to_lnum do
+    cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
+  end
+  return cur - 1
+end
+
+--- Reconcile speculative block boundaries in file order, stitching cross-block multiline records,
+--- recovering from mis-speculations or `max_lookahead` truncations, and resolving `slow_rows`.
+---@param scanner CsvView.Scanner
+---@param store CsvView.Store
+---@param bptr ffi.cdata*?
+---@param first_bidx integer 1-based Store block index of `bidx = 0`
+---@param start_lnum integer
+---@param nrows integer
+---@param nblocks integer
+---@param total_lines integer
+---@param state CsvView.ParallelScan.ReconcileState
+---@return integer scanned_lines
+---@return boolean mostly_missed
+local function reconcile_boundaries(scanner, store, bptr, first_bidx, start_lnum, nrows, nblocks, total_lines, state)
+  local blocks = store.blocks
+  local slice_end = start_lnum + nrows - 1
+  local repaired_end = start_lnum - 1
+  local prev_open_start = nil ---@type integer?
+  local misses = 0
+
+  for bidx = 0, nblocks - 1 do
+    local store_bidx = first_bidx + bidx
+    local block = blocks[store_bidx]
+    local blk_start = start_lnum + bidx * CAP
+    local blk_end = math.min(slice_end, blk_start + CAP - 1)
+    local need_open = prev_open_start ~= nil
+    local guessed_open = state.spec_inq[bidx] == 1
+    local next_open = state.end_inq[bidx] == 1 and (blk_start + state.suffix_start[bidx]) or nil
+
+    if state.force_repair[bidx] then
+      misses = misses + 1
+      local from = prev_open_start or math.max(blk_start, repaired_end + 1)
+      repaired_end = repair_lines(scanner, store, bptr, from, blk_end, total_lines)
+      prev_open_start = nil
+    elseif repaired_end >= blk_start then
+      -- An earlier repaired multiline record spilled into this block.
+      if guessed_open and blk_start + state.prefix_rows[bidx] - 1 == repaired_end then
+        fold_slow_rows(scanner, block, blk_start, state.slow_rows[bidx], bptr)
+        prev_open_start = next_open
+      else
+        misses = misses + 1
+        repaired_end = repair_lines(scanner, store, bptr, repaired_end + 1, blk_end, total_lines)
+        block.stale = true
+        prev_open_start = nil
+      end
+    elseif need_open ~= guessed_open then
+      misses = misses + 1
+      reset_speculated_block(store, store_bidx)
+      repaired_end = repair_lines(scanner, store, bptr, prev_open_start or blk_start, blk_end, total_lines)
+      prev_open_start = nil
+    elseif prev_open_start ~= nil then
+      -- Speculation hit on an open multiline boundary: stitch only the single boundary record.
+      local rec_end = scanner:scan_record(prev_open_start, total_lines, store, bptr)
+      local expected_end = blk_start + state.prefix_rows[bidx] - 1
+      if rec_end ~= expected_end then
+        misses = misses + 1
+        repaired_end = repair_lines(scanner, store, bptr, rec_end + 1, blk_end, total_lines)
+        block.stale = true
+        prev_open_start = nil
+      else
+        fold_slow_rows(scanner, block, blk_start, state.slow_rows[bidx], bptr)
+        prev_open_start = next_open
+      end
+    else
+      -- Speculation hit on a clean boundary: zero lines to re-parse.
+      fold_slow_rows(scanner, block, blk_start, state.slow_rows[bidx], bptr)
+      prev_open_start = next_open
+    end
+  end
+
+  if prev_open_start ~= nil then
+    local rec_end = scanner:scan_record(prev_open_start, total_lines, store, bptr)
+    if rec_end > repaired_end then
+      repaired_end = rec_end
+    end
+  end
+
+  local mostly_missed = nblocks >= 8 and misses * 4 > nblocks * 3
+  return math.max(nrows, repaired_end - start_lnum + 1), mostly_missed
+end
+
+--- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` in parallel using `WorkerPool`
+--- and `ScanWorker`, committing results directly into `store`.
 --- Returns `(scanned_lines, mostly_missed)`, or `nil` if parallel scan is disabled/unsupported.
 ---@param scanner CsvView.Scanner
 ---@param store CsvView.Store
@@ -1206,228 +632,62 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
   end
   local cbuf_u64 = cbuf ~= nil and ptr_to_u64(cbuf) or ffi.new("uint64_t", 0)
 
-  -- Pre-warm the BMP width table on the first slice (up to 256 lines) and learn expected column count.
   if start_lnum == 1 then
-    local pre_n = math.min(256, nrows)
-    if bptr ~= nil then
-      for r = 0, pre_n - 1 do
-        local lp = ml_get_buf(bptr, 1 + r)
-        local ln = ml_get_buf_len(bptr, 1 + r)
-        if lp ~= nil and ln > 0 then
-          width_mod.prewarm_ptr(lp, ln)
-        end
-      end
-    else
-      local pre_lines = vim.api.nvim_buf_get_lines(scanner._bufnr, 0, pre_n, false)
-      for r = 1, #pre_lines do
-        local s = pre_lines[r]
-        if #s > 0 then
-          width_mod.prewarm_ptr(ffi.cast("const uint8_t *", s), #s)
-        end
-      end
-    end
-    scanner._expected_ncols = infer_expected_ncols(scanner, bptr, total_lines)
+    prewarm_first_slice(scanner, bptr, nrows, total_lines)
   end
 
-  local delim = scanner._delim_first
-  local quote = scanner._quote_byte
-  local comment_lines = scanner._comment_lines or 0
-  local max_lookahead = scanner._max_lookahead
   local expected_ncols = scanner._expected_ncols or 0
   local nblocks = math.floor((nrows + CAP - 1) / CAP)
   local first_bidx = math.floor((start_lnum - 1) / CAP) + 1
-  local blocks = store.blocks
-  local jobs = p.jobs
-  local bufnr = scanner._bufnr
 
-  local spec_inq_arr = {}
-  local end_inq_arr = {}
-  local prefix_arr = {}
-  local suffix_arr = {}
-  local force_repair = {}
-  local slow_rows_map = {}
+  ---@type CsvView.ParallelScan.ReconcileState
+  local state = {
+    spec_inq = {},
+    end_inq = {},
+    prefix_rows = {},
+    suffix_start = {},
+    force_repair = {},
+    slow_rows = {},
+  }
 
-  local in_flight = 0
   local next_b = 0
   local failed = false
 
-  local function harvest(w)
-    local j = jobs[w]
-    in_flight = in_flight - 1
-    if j.had_error ~= 0 then
-      failed = true
-      return
-    end
-    local bidx = j.block_idx
-    spec_inq_arr[bidx] = j.spec_inq
-    end_inq_arr[bidx] = j.end_inq
-    prefix_arr[bidx] = j.prefix_rows
-    suffix_arr[bidx] = j.suffix_start
-    if j.oom ~= 0 then
-      force_repair[bidx] = true
-      return
-    end
-
-    local block = blocks[first_bidx + bidx]
-    local nc = j.nc
-    if nc > 0 then
-      ensure_bmax(block, nc)
-      local bmax_src = ffi.cast("const int32_t *", ffi.cast("uintptr_t", j.bmax_ptr))
-      ffi.copy(block.bmax, bmax_src, nc * 4)
-    end
-    block.bnc = nc
-    ffi.copy(block.holders, j.holders, 128)
-    block.stale = false
-    block.all_placeholder = false
-
-    if j.uniform ~= 0 then
-      block.uniform_nf = j.uniform_nf
-      block.lines = nil
-      block.ncont = 0
-      block.ncomment = 0
-    else
-      block.uniform_nf = nil
-      local lines = materialize_block(block)
-      local pfx, sfx = j.prefix_rows, j.suffix_start
-      local nf_a, aux_a, sk_a, k_a, fl_a = j.nf, j.aux, j.skipped, j.kind, j.flags
-      local bn = block.n
-      local ncont = 0
-      local ncomment = 0
-      for r = pfx, sfx - 1 do
-        local k = k_a[r]
-        local l = lines[r]
-        l.nf = nf_a[r]
-        l.aux = aux_a[r]
-        l.skipped = sk_a[r]
-        l.kind = k
-        l.flags = fl_a[r]
-        if k == ML_CONT then
-          ncont = ncont + 1
-        elseif k == COMMENT then
-          ncomment = ncomment + 1
-        end
-      end
-      for r = 0, pfx - 1 do
-        local l = lines[r]
-        l.nf, l.aux, l.skipped, l.kind, l.flags = 0, 0, 0, SINGLE, PLACEHOLDER
-      end
-      for r = sfx, bn - 1 do
-        local l = lines[r]
-        l.nf, l.aux, l.skipped, l.kind, l.flags = 0, 0, 0, SINGLE, PLACEHOLDER
-      end
-      block.ncont = ncont
-      block.ncomment = ncomment
-      if ncont > 0 or ncomment > 0 then
-        store.ncont = store.ncont + ncont
-        store.ncomment = store.ncomment + ncomment
-        store:_dirty(first_bidx + bidx)
-      end
-    end
-
-    local sc = j.slow_count
-    if sc > 0 then
-      local list = {}
-      local sr = j.slow_rows
-      for k = 0, sc - 1 do
-        list[k + 1] = sr[k]
-      end
-      slow_rows_map[bidx] = list
-    end
-  end
-
-  local function dispatch(w, bidx)
-    local blk_start = start_lnum + bidx * CAP
-    local bn = math.min(CAP, nrows - bidx * CAP)
-    local dst = p.data_bufs[w]
-    local cap = p.data_caps[w]
-    local used = 0
-
-    if bptr ~= nil then
-      for r = 0, bn - 1 do
-        local lnum = blk_start + r
-        local lp = ml_get_buf(bptr, lnum)
-        local ln = ml_get_buf_len(bptr, lnum)
-        local need = used + ln + 1
-        if need > cap then
-          dst = ensure_slot_cap(p, w, need)
-          if dst == nil then
-            force_repair[bidx] = true
-            return false
-          end
-          cap = p.data_caps[w]
-        end
-        ffi.copy(dst + used, lp, ln + 1)
-        used = need
-      end
-    else
-      local chunk = vim.api.nvim_buf_get_lines(bufnr, blk_start - 1, blk_start - 1 + bn, false)
-      for r = 1, bn do
-        local str = chunk[r] or ""
-        local ln = #str
-        if ln > 0 and C.memchr(str, 0, ln) ~= nil then
-          -- Embedded NUL in Lua string cannot use NUL-sentinel worker; repair block via exact Scanner.
-          force_repair[bidx] = true
-          return false
-        end
-        local need = used + ln + 1
-        if need > cap then
-          dst = ensure_slot_cap(p, w, need)
-          if dst == nil then
-            force_repair[bidx] = true
-            return false
-          end
-          cap = p.data_caps[w]
-        end
-        ffi.copy(dst + used, str, ln)
-        dst[used + ln] = 0
-        used = need
-      end
-    end
-
-    local j = jobs[w]
-    j.nrows = bn
-    j.start_lnum = blk_start
-    j.comment_lines = comment_lines
-    j.comment_ptr = cbuf_u64
-    j.ncomments = ncomments
-    j.block_idx = bidx
-    j.max_lookahead = max_lookahead
-    j.expected_ncols = expected_ncols
-    j.delim = delim
-    j.quote = quote
-    j.had_error = 0
-    in_flight = in_flight + 1
-    signal_worker(p, w)
-    return true
-  end
-
-  local function dispatch_next(w)
+  ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
+  ---@return boolean submitted
+  local function submit_next_block(slot)
     while next_b < nblocks do
       local bidx = next_b
       next_b = next_b + 1
-      if dispatch(w, bidx) then
+      if prepare_block_job(slot, scanner, bptr, start_lnum, nrows, bidx, cbuf_u64, ncomments, expected_ncols) then
+        p:submit(slot)
         return true
       end
+      state.force_repair[bidx] = true
     end
+    p:release(slot)
     return false
   end
 
-  for w = 0, nworkers - 1 do
-    if not dispatch_next(w) then
+  while next_b < nblocks do
+    local slot = p:acquire()
+    if not slot then
       break
     end
+    submit_next_block(slot)
   end
 
-  while in_flight > 0 do
-    local w = wait_any_worker(p)
-    if w < 0 then
+  while p:in_flight() > 0 do
+    local completed = p:wait_any()
+    if not completed or not completed.ok then
       failed = true
+      if completed then
+        p:release(completed)
+      end
       break
     end
-    harvest(w)
-    if not failed then
-      dispatch_next(w)
-    end
+    harvest_block(completed, store, first_bidx, state)
+    submit_next_block(completed)
   end
 
   if cbuf ~= nil then
@@ -1440,146 +700,7 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
     return nil
   end
 
-  -- Reconcile speculative block boundaries and resolve any remaining slow-width lines.
-  local slice_end = start_lnum + nrows - 1
-  local repaired_end = start_lnum - 1
-  local prev_open_start = nil
-  local misses = 0
-
-  local function reset_block(bidx)
-    local block = blocks[first_bidx + bidx]
-    if block.ncont > 0 or block.ncomment > 0 then
-      store.ncont = store.ncont - block.ncont
-      store.ncomment = store.ncomment - block.ncomment
-      block.ncont = 0
-      block.ncomment = 0
-      store:_dirty(first_bidx + bidx)
-    end
-    block.lines = nil
-    block.uniform_nf = nil
-    block.all_placeholder = true
-    reset_block_bmax(block)
-  end
-
-  local function fold_slow_rows(bidx, blk_start)
-    local list = slow_rows_map[bidx]
-    if not list then
-      return
-    end
-    local block = blocks[first_bidx + bidx]
-    local lines = block.lines
-    for k = 1, #list do
-      local slot = list[k]
-      local kind, skipped
-      if block.uniform_nf ~= nil then
-        kind, skipped = SINGLE, 0
-      else
-        local line = lines[slot]
-        kind, skipped = line.kind, line.skipped
-      end
-      local lp, ln, from_ml = scanner:_get_line_ptr(blk_start + slot, bptr)
-      if lp ~= nil then
-        local nf = scanner:_scan_line_collect(lp, ln, from_ml, kind == ML_CONT, 0)
-        local widths = scanner._ml_widths
-        local max_col = skipped + nf
-        if max_col > block.bmax_cap then
-          ensure_bmax(block, max_col)
-        end
-        if max_col > block.bnc then
-          block.bnc = max_col
-        end
-        local bmax = block.bmax
-        local is_holder = false
-        for j = 0, nf - 1 do
-          local col0 = skipped + j
-          local w = widths[j]
-          local cur = bmax[col0]
-          if w >= cur then
-            if w > cur then
-              bmax[col0] = w
-            end
-            is_holder = true
-          end
-        end
-        if is_holder then
-          holder_set(block, slot)
-        end
-      end
-    end
-  end
-
-  for bidx = 0, nblocks - 1 do
-    local blk_start = start_lnum + bidx * CAP
-    local blk_end = math.min(slice_end, blk_start + CAP - 1)
-    local need_open = prev_open_start ~= nil
-    local guessed_open = spec_inq_arr[bidx] == 1
-
-    if force_repair[bidx] then
-      misses = misses + 1
-      local cur = prev_open_start or math.max(blk_start, repaired_end + 1)
-      while cur <= blk_end do
-        cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
-      end
-      repaired_end = cur - 1
-      prev_open_start = nil
-    elseif repaired_end >= blk_start then
-      -- A previous repaired multiline record spilled into this block.
-      if guessed_open and blk_start + prefix_arr[bidx] - 1 == repaired_end then
-        fold_slow_rows(bidx, blk_start)
-        prev_open_start = end_inq_arr[bidx] == 1 and (blk_start + suffix_arr[bidx]) or nil
-      else
-        misses = misses + 1
-        local cur = repaired_end + 1
-        while cur <= blk_end do
-          cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
-        end
-        blocks[first_bidx + bidx].stale = true
-        repaired_end = cur - 1
-        prev_open_start = nil
-      end
-    elseif need_open ~= guessed_open then
-      misses = misses + 1
-      reset_block(bidx)
-      local cur = prev_open_start or blk_start
-      while cur <= blk_end do
-        cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
-      end
-      repaired_end = cur - 1
-      prev_open_start = nil
-    else
-      -- Speculation hit!
-      if need_open then
-        local rec_end = scanner:scan_record(prev_open_start, total_lines, store, bptr)
-        local expected_end = blk_start + prefix_arr[bidx] - 1
-        if rec_end ~= expected_end then
-          misses = misses + 1
-          local cur = rec_end + 1
-          while cur <= blk_end do
-            cur = scanner:scan_record(cur, total_lines, store, bptr) + 1
-          end
-          blocks[first_bidx + bidx].stale = true
-          repaired_end = cur - 1
-          prev_open_start = nil
-        else
-          fold_slow_rows(bidx, blk_start)
-          prev_open_start = end_inq_arr[bidx] == 1 and (blk_start + suffix_arr[bidx]) or nil
-        end
-      else
-        fold_slow_rows(bidx, blk_start)
-        prev_open_start = end_inq_arr[bidx] == 1 and (blk_start + suffix_arr[bidx]) or nil
-      end
-    end
-  end
-
-  if prev_open_start ~= nil then
-    local rec_end = scanner:scan_record(prev_open_start, total_lines, store, bptr)
-    if rec_end > repaired_end then
-      repaired_end = rec_end
-    end
-  end
-
-  local mostly_missed = nblocks >= 8 and misses * 4 > nblocks * 3
-  return math.max(nrows, repaired_end - start_lnum + 1), mostly_missed
+  return reconcile_boundaries(scanner, store, bptr, first_bidx, start_lnum, nrows, nblocks, total_lines, state)
 end
 
 M._shutdown = shutdown_pool

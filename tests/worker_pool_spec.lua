@@ -1,0 +1,111 @@
+local WorkerPool = require("csvview.worker_pool")
+
+describe("worker pool", function()
+  if not WorkerPool.available then
+    return
+  end
+
+  local TEST_JOB_CDEF = [[
+    typedef struct {
+      int32_t input;
+      int32_t output;
+      uint8_t fail;
+    } CsvViewTestPoolJob;
+  ]]
+
+  local function test_factory()
+    return function(job)
+      if job.fail ~= 0 then
+        error("simulated worker failure")
+      end
+      job.output = job.input * job.input + 1
+    end
+  end
+
+  it("dispatches jobs in parallel across multiple workers and collects all results", function()
+    local inited = 0
+    local freed = 0
+    local pool = assert(WorkerPool.new({
+      workers = 4,
+      job_cdef = TEST_JOB_CDEF,
+      job_type = "CsvViewTestPoolJob",
+      worker_factory = test_factory,
+      on_slot_init = function()
+        inited = inited + 1
+      end,
+      on_slot_free = function()
+        freed = freed + 1
+      end,
+    }))
+
+    assert.equals(4, pool:worker_count())
+    assert.equals(4, inited)
+
+    local results = {}
+    local next_val = 1
+    local total = 32
+
+    while next_val <= total do
+      local slot = pool:acquire()
+      if not slot then
+        break
+      end
+      slot.job.input = next_val
+      slot.job.fail = 0
+      pool:submit(slot)
+      next_val = next_val + 1
+    end
+
+    assert.equals(4, pool:in_flight())
+    assert.is_nil(pool:acquire())
+
+    while pool:in_flight() > 0 do
+      local completed = assert(pool:wait_any())
+      assert.is_true(completed.ok)
+      results[completed.job.input] = completed.job.output
+      if next_val <= total then
+        completed.job.input = next_val
+        completed.job.fail = 0
+        pool:submit(completed)
+        next_val = next_val + 1
+      else
+        pool:release(completed)
+      end
+    end
+
+    for i = 1, total do
+      assert.equals(i * i + 1, results[i])
+    end
+
+    pool:shutdown()
+    assert.equals(4, freed)
+    -- Shutdown must be idempotent
+    pool:shutdown()
+    assert.equals(4, freed)
+  end)
+
+  it("supports single-worker mode and surfaces worker errors cleanly", function()
+    local pool = assert(WorkerPool.new({
+      workers = 1,
+      job_cdef = TEST_JOB_CDEF,
+      job_type = "CsvViewTestPoolJob",
+      worker_factory = test_factory,
+    }))
+
+    local slot = assert(pool:acquire())
+    slot.job.input = 7
+    slot.job.fail = 0
+    pool:submit(slot)
+    local done1 = assert(pool:wait_any())
+    assert.is_true(done1.ok)
+    assert.equals(50, done1.job.output)
+
+    done1.job.fail = 1
+    pool:submit(done1)
+    local done2 = assert(pool:wait_any())
+    assert.is_false(done2.ok)
+    pool:release(done2)
+
+    pool:shutdown()
+  end)
+end)

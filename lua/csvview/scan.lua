@@ -134,6 +134,31 @@ end
 M.is_number_ptr = is_number_ptr
 
 ---@class CsvView.Scanner
+---@field _bufnr integer
+---@field _parser CsvView.Parser
+---@field _source table
+---@field _is_buffer_source boolean
+---@field _allow_memline boolean
+---@field _quote_byte integer
+---@field _delim_first integer
+---@field _delim_len integer
+---@field _delim_ffi ffi.cdata*
+---@field _cls ffi.cdata*
+---@field _custom_is_comment? fun(lnum: integer, line: string): boolean
+---@field _comment_lines? integer
+---@field _comment_prefixes string[]
+---@field _comment_ptrs ffi.cdata*[]
+---@field _comment_lens integer[]
+---@field _comment_firsts integer[]
+---@field _ncomments integer
+---@field _has_empty_comment boolean
+---@field _max_lookahead integer
+---@field _expected_ncols? integer
+---@field _seg_cap integer
+---@field _segs ffi.cdata*
+---@field _ml_widths ffi.cdata*
+---@field _ml_widths_cap integer
+---@field _ml_counts integer[]
 local Scanner = {}
 Scanner.__index = Scanner
 
