@@ -144,6 +144,7 @@ function Metrics:compute_buffer(on_end)
   self._queue = nlines > 0 and { { s = 1, e = nlines } } or {}
   self._changed = {}
   self._bulk = true
+  self._skip_parallel = false
   self._started_at = vim.uv.hrtime()
   self._notified_slow = false
   add_callback(self, on_end)
@@ -286,7 +287,7 @@ function Metrics:step(units, budget_ns)
     -- Chunked Pure LuaJIT uv.new_thread parallel pipeline: works for arbitrary file sizes
     -- (including millions of lines) while staying within the scheduler frame budget.
     local q = queue[1]
-    if parallel_scan.available and q and store._uniform then
+    if parallel_scan.available and not self._skip_parallel and q and store._uniform then
       local avail = q.e - q.s + 1
       if (q.s - 1) % Store.CAP == 0 then
         local is_tail = q.s + avail - 1 == total_lines
@@ -296,8 +297,11 @@ function Metrics:step(units, budget_ns)
             slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
           end
           if slice_rows > 0 then
-            local scanned =
+            local scanned, mostly_repaired =
               parallel_scan.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines, self._opts.parser.workers)
+            if mostly_repaired then
+              self._skip_parallel = true
+            end
             if scanned and scanned > 0 then
               q.orig_s = q.orig_s or q.s
               q.s = q.s + scanned

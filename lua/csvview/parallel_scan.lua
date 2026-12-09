@@ -1029,10 +1029,12 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
   -- Repair any blocks flagged with multiline seams or slow/unseen widths in ascending order.
   local slice_end = start_lnum + nrows - 1
   local repaired_end = start_lnum - 1
+  local repaired_blocks = 0
   for bidx = 0, nblocks - 1 do
     local blk_start = start_lnum + bidx * CAP
     local blk_end = math.min(slice_end, blk_start + CAP - 1)
     if repair[bidx] then
+      repaired_blocks = repaired_blocks + 1
       if repaired_end < blk_end then
         local cur = math.max(blk_start, repaired_end + 1)
         while cur <= blk_end do
@@ -1047,7 +1049,8 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
     end
   end
 
-  return math.max(nrows, repaired_end - start_lnum + 1)
+  local mostly_repaired = nblocks >= 8 and repaired_blocks * 4 > nblocks * 3
+  return math.max(nrows, repaired_end - start_lnum + 1), mostly_repaired
 end
 
 M._shutdown = shutdown_pool

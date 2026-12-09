@@ -1,6 +1,8 @@
 local ffi = require("ffi")
 
 local C = ffi.C
+local cast = ffi.cast
+local u8ptr_t = ffi.typeof("const uint8_t *")
 
 local M = {
   available = nil,
@@ -8,23 +10,22 @@ local M = {
   len_fn = nil,
 }
 
-local cdef_ok = pcall(
-  ffi.cdef,
-  [[
-  void *buflist_findnr(int nr);
-  const uint8_t *ml_get_buf(void *buf, int32_t lnum);
-  int ml_get_buf_len(void *buf, int32_t lnum);
-]]
-)
-if cdef_ok then
-  local fn_ok = pcall(function()
-    M.get_fn = C.ml_get_buf
-    M.len_fn = C.ml_get_buf_len
-  end)
-  if not fn_ok then
-    M.available = false
+-- Declare each symbol independently so a prior `ffi.cdef` from another plugin
+-- (for example `char *ml_get_buf(...)`) cannot prevent declaring the others.
+pcall(ffi.cdef, "void *buflist_findnr(int nr);")
+pcall(ffi.cdef, "const uint8_t *ml_get_buf(void *buf, int32_t lnum);")
+pcall(ffi.cdef, "int ml_get_buf_len(void *buf, int32_t lnum);")
+
+local fn_ok = pcall(function()
+  local raw_get = C.ml_get_buf
+  M.len_fn = C.ml_get_buf_len
+  -- Always cast to `const uint8_t *` because another plugin may have declared
+  -- `ml_get_buf` as returning signed `char *` (where UTF-8 bytes >= 0x80 are negative).
+  M.get_fn = function(bptr, lnum)
+    return cast(u8ptr_t, raw_get(bptr, lnum))
   end
-else
+end)
+if not fn_ok then
   M.available = false
 end
 
@@ -47,12 +48,13 @@ local function ensure_probed()
       if bptr == nil then
         return false
       end
-      local p1 = C.ml_get_buf(bptr, 1)
+      local p1 = cast(u8ptr_t, C.ml_get_buf(bptr, 1))
       local n1 = C.ml_get_buf_len(bptr, 1)
-      if p1 == nil or n1 ~= #s1 or ffi.string(p1, n1) ~= s1 then
+      -- Verify unsigned byte indexing on UTF-8 ('日' starts with 0xE6 = 230, never -26).
+      if p1 == nil or n1 ~= #s1 or p1[4] ~= 0xE6 or ffi.string(p1, n1) ~= s1 then
         return false
       end
-      local p2 = C.ml_get_buf(bptr, 2)
+      local p2 = cast(u8ptr_t, C.ml_get_buf(bptr, 2))
       local n2 = C.ml_get_buf_len(bptr, 2)
       if p2 == nil or n2 ~= #s2 then
         return false
@@ -95,7 +97,7 @@ end
 ---@return ffi.cdata* ptr const uint8_t*
 ---@return integer len byte length
 function M.get_line(bptr, lnum)
-  return C.ml_get_buf(bptr, lnum), C.ml_get_buf_len(bptr, lnum)
+  return cast(u8ptr_t, C.ml_get_buf(bptr, lnum)), C.ml_get_buf_len(bptr, lnum)
 end
 
 return M

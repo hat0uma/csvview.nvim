@@ -21,35 +21,27 @@ local function ensure_buf(len)
 end
 
 local has_linetabsize = false
+local linetabsize_void = ffi.typeof("void *")
 do
-  local ok = pcall(
-    ffi.cdef,
-    [[
-    typedef unsigned char char_u;
-    int linetabsize_col(int startcol, char_u *s);
-  ]]
-  )
-  if ok then
-    ok = pcall(function()
-      probe_buf[0], probe_buf[1] = 97, 0
-      return C.linetabsize_col(0, probe_buf)
-    end)
-    has_linetabsize = ok
-  end
+  pcall(ffi.cdef, "int linetabsize_col(int startcol, unsigned char *s);")
+  local ok, w = pcall(function()
+    probe_buf[0], probe_buf[1] = 97, 0
+    return C.linetabsize_col(0, ffi.cast(linetabsize_void, probe_buf))
+  end)
+  has_linetabsize = ok and w == 1
 end
 
 local has_utf_cells = false
 do
-  local ok1 = pcall(ffi.cdef, "int utf_ptr2cells(const unsigned char *p);")
-  local ok2 = pcall(ffi.cdef, "int utfc_ptr2len(const unsigned char *p);")
-  if ok1 and ok2 then
-    local ok3, cells, clen = pcall(function()
-      -- U+65E5 ('日'): E6 97 A5
-      probe_buf[0], probe_buf[1], probe_buf[2], probe_buf[3] = 0xE6, 0x97, 0xA5, 0
-      return C.utf_ptr2cells(probe_buf), C.utfc_ptr2len(probe_buf)
-    end)
-    has_utf_cells = ok3 and cells == 2 and clen == 3
-  end
+  pcall(ffi.cdef, "int utf_ptr2cells(const unsigned char *p);")
+  pcall(ffi.cdef, "int utfc_ptr2len(const unsigned char *p);")
+  local ok, cells, clen = pcall(function()
+    -- U+65E5 ('日'): E6 97 A5
+    probe_buf[0], probe_buf[1], probe_buf[2], probe_buf[3] = 0xE6, 0x97, 0xA5, 0
+    local vp = ffi.cast(linetabsize_void, probe_buf)
+    return C.utf_ptr2cells(vp), C.utfc_ptr2len(vp)
+  end)
+  has_utf_cells = ok and cells == 2 and clen == 3
 end
 
 M.has_linetabsize = has_linetabsize
@@ -103,12 +95,18 @@ function M.learn(cp, p, idx, len)
     end
     probe_buf[1 + len] = 97 -- 'a'
     probe_buf[2 + len] = 0
-    local cells = C.utf_ptr2cells(probe_buf + 1)
-    if cells > 0 and cells <= 4 and C.utfc_ptr2len(probe_buf) == 1 and C.utfc_ptr2len(probe_buf + 1) == len then
+    local p1 = ffi.cast(linetabsize_void, probe_buf + 1)
+    local cells = C.utf_ptr2cells(p1)
+    if
+      cells > 0
+      and cells <= 4
+      and C.utfc_ptr2len(ffi.cast(linetabsize_void, probe_buf)) == 1
+      and C.utfc_ptr2len(p1) == len
+    then
       -- Also verify linetabsize_col agrees (catches any special 'isprint' / 'listchars' cases)
       if has_linetabsize then
         probe_buf[1 + len] = 0
-        if C.linetabsize_col(0, probe_buf + 1) == cells then
+        if C.linetabsize_col(0, p1) == cells then
           v = cells + 1
         end
       else
@@ -142,7 +140,7 @@ function M.slow_width_ptr(p, s, e, from_memline)
     end
   end
   if has_linetabsize then
-    return C.linetabsize_col(s, char_buf) - s
+    return C.linetabsize_col(s, ffi.cast(linetabsize_void, char_buf)) - s
   end
   return vim.fn.strdisplaywidth(ffi.string(char_buf, len), s)
 end

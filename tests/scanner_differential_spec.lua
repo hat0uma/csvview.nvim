@@ -398,4 +398,18 @@ describe("differential scanner verification", function()
     assert.same(expected, snapshot_metrics(view.metrics), "multi-block lazy edits")
     csvview.disable(buf)
   end)
+
+  it("reads unsigned UTF-8 bytes from buf_reader even if ml_get_buf was declared as signed char *", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { '1,検索結果,"## Summary / 概要' })
+    local bptr = buf_reader.get_buf_ptr(buf)
+    if bptr ~= nil then
+      local p, n = buf_reader.get_line(bptr, 1)
+      assert.is_true(n > 4)
+      -- '検' is E6 A4 9C; must be unsigned 230, never signed -26
+      assert.equals(0xE6, p[2])
+      for i = 0, n - 1 do
+        assert.is_true(p[i] >= 0 and p[i] <= 255)
+      end
+    end
+  end)
 end)
