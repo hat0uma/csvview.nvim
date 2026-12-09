@@ -49,7 +49,6 @@ local JOB_CDEF = [[
     uint32_t expected_ncols;
     uint8_t delim;
     uint8_t quote;
-    uint8_t allow_prune;
     uint8_t stop;
     uint8_t uniform;
     uint8_t oom;
@@ -172,8 +171,8 @@ local function retry_io(fn, fd, buf)
 end
 
 --- Worker thread entry point (runs in an isolated LuaJIT state via vim.uv.new_thread).
---- Implements csveee-style speculative parallel multiline parsing with per-line slow-width tracking
---- and exact UTF-8 byte-length upper-bound pruning. Must NOT capture any upvalues.
+--- Implements csveee-style speculative parallel multiline parsing with per-line slow-width tracking.
+--- Must NOT capture any upvalues.
 local function worker_entry(
   job_addr_lo,
   job_addr_hi,
@@ -258,86 +257,57 @@ local function worker_entry(
       last_d, last_q = d, q
     end
 
-    -- Exact Tier-1 UTF-8 display width + safe upper-bound classification:
-    --   >= 0 : exact display width
-    --   -1   : valid printable UTF-8 with unknown/unsafe codepoint (guaranteed display_width <= byte_len)
-    --   -2   : control, format (<xxxx>), invalid UTF-8, or non-default isprint (width may exceed byte_len)
-    local function wide_worker(p, s, e, allow_prune)
+    -- Exact Tier-1 BMP UTF-8 display width from the shared width cache.
+    -- Returns >= 0 for exact width, or -1 if the row needs main-thread width resolution.
+    local function wide_worker(p, s, e)
       local w = 0
       local i = s
-      local unknown_valid = false
       while i < e do
         local b = p[i]
         if b < 0x80 then
           if b < 0x20 or b == 0x7F then
-            return -2
+            return -1
           end
           w = w + 1
           i = i + 1
         elseif b >= 0xC2 and b < 0xE0 then
           if i + 1 >= e then
-            return -2
+            return -1
           end
           local b1 = p[i + 1]
           if band(b1, 0xC0) ~= 0x80 then
-            return -2
+            return -1
           end
           local cp = bor(lshift(band(b, 0x1F), 6), band(b1, 0x3F))
-          if cp < 0xA0 then
-            return -2
-          end
           local v = cw[cp]
           if v == 0 or v == 255 then
-            if allow_prune == 0 then
-              return -2
-            end
-            unknown_valid = true
-          else
-            w = w + v - 1
+            return -1
           end
+          w = w + v - 1
           i = i + 2
         elseif b >= 0xE0 and b < 0xF0 then
           if i + 2 >= e then
-            return -2
+            return -1
           end
           local b1, b2 = p[i + 1], p[i + 2]
           if band(b1, 0xC0) ~= 0x80 or band(b2, 0xC0) ~= 0x80 then
-            return -2
+            return -1
           end
           local cp = bor(lshift(band(b, 0x0F), 12), lshift(band(b1, 0x3F), 6), band(b2, 0x3F))
           if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) then
-            return -2
+            return -1
           end
           local v = cw[cp]
           if v == 0 or v == 255 then
-            if allow_prune == 0 or cp == 0xFEFF or cp >= 0xFFF0 or (cp >= 0x2000 and cp <= 0x206F and cp ~= 0x200D) then
-              return -2
-            end
-            unknown_valid = true
-          else
-            w = w + v - 1
+            return -1
           end
+          w = w + v - 1
           i = i + 3
-        elseif b >= 0xF0 and b <= 0xF4 then
-          if i + 3 >= e then
-            return -2
-          end
-          local b1, b2, b3 = p[i + 1], p[i + 2], p[i + 3]
-          if band(b1, 0xC0) ~= 0x80 or band(b2, 0xC0) ~= 0x80 or band(b3, 0xC0) ~= 0x80 then
-            return -2
-          end
-          local cp =
-            bor(lshift(band(b, 0x07), 18), lshift(band(b1, 0x3F), 12), lshift(band(b2, 0x3F), 6), band(b3, 0x3F))
-          if cp < 0x10000 or cp > 0x10FFFF or allow_prune == 0 or cp >= 0x40000 then
-            return -2
-          end
-          unknown_valid = true
-          i = i + 4
         else
-          return -2
+          return -1
         end
       end
-      return unknown_valid and -1 or w
+      return w
     end
 
     local function match_comment_prefixes(data, pos, cbuf, ncomments)
@@ -502,7 +472,6 @@ local function worker_entry(
 
     local ml_cap = 256
     local ml_w = ffi_t.new("int32_t[?]", ml_cap)
-    local ml_blen = ffi_t.new("int32_t[?]", ml_cap)
     local ml_nf = ffi_t.new("uint32_t[?]", 1024)
 
     local function ensure_ml(need)
@@ -511,14 +480,12 @@ local function worker_entry(
           ml_cap = ml_cap * 2
         end
         local gw = ffi_t.new("int32_t[?]", ml_cap)
-        local gb = ffi_t.new("int32_t[?]", ml_cap)
         ffi_t.copy(gw, ml_w, ffi_t.sizeof(ml_w))
-        ffi_t.copy(gb, ml_blen, ffi_t.sizeof(ml_blen))
-        ml_w, ml_blen = gw, gb
+        ml_w = gw
       end
     end
 
-    local function scan_line_into_ml(data, pos, q, inq, w_off, allow_prune)
+    local function scan_line_into_ml(data, pos, q, inq, w_off)
       local i = pos
       local s = pos
       local hi = false
@@ -550,9 +517,7 @@ local function worker_entry(
           if idx >= ml_cap then
             ensure_ml(idx + 1)
           end
-          local blen = i - s
-          ml_blen[idx] = blen
-          ml_w[idx] = hi and wide_worker(data, s, i, allow_prune) or blen
+          ml_w[idx] = hi and wide_worker(data, s, i) or (i - s)
           nf = nf + 1
           i = i + 1
           s = i
@@ -569,9 +534,7 @@ local function worker_entry(
       if idx >= ml_cap then
         ensure_ml(idx + 1)
       end
-      local blen = i - s
-      ml_blen[idx] = blen
-      ml_w[idx] = hi and wide_worker(data, s, i, allow_prune) or blen
+      ml_w[idx] = hi and wide_worker(data, s, i) or (i - s)
       nf = nf + 1
       return nf, inq, i + 1
     end
@@ -596,7 +559,6 @@ local function worker_entry(
       local nrows = job.nrows
       local max_la = job.max_lookahead
       local exp_cols = job.expected_ncols
-      local allow_prune = job.allow_prune
       local holders = job.holders
       local slow_rows = job.slow_rows
       local nf_arr = job.nf
@@ -685,8 +647,7 @@ local function worker_entry(
                 i = i + 1
               end
             elseif k == 1 then
-              local blen = i - s
-              local w = hi and wide_worker(data, s, i, allow_prune) or blen
+              local w = hi and wide_worker(data, s, i) or (i - s)
               if col >= bmax_cap then
                 bmax, bmax_cap = grow_bmax(col)
                 if bmax == nil then
@@ -694,15 +655,15 @@ local function worker_entry(
                   break
                 end
               end
-              local cur = bmax[col]
               if w >= 0 then
+                local cur = bmax[col]
                 if w >= cur then
                   if w > cur then
                     bmax[col] = w
                   end
                   is_holder = true
                 end
-              elseif w == -2 or blen >= cur then
+              else
                 row_slow = true
               end
               col = col + 1
@@ -723,8 +684,7 @@ local function worker_entry(
           end
 
           -- Finalize last field on this line
-          local blen = i - s
-          local w = hi and wide_worker(data, s, i, allow_prune) or blen
+          local w = hi and wide_worker(data, s, i) or (i - s)
           if col >= bmax_cap then
             bmax, bmax_cap = grow_bmax(col)
             if bmax == nil then
@@ -732,15 +692,15 @@ local function worker_entry(
               break
             end
           end
-          local cur = bmax[col]
           if w >= 0 then
+            local cur = bmax[col]
             if w >= cur then
               if w > cur then
                 bmax[col] = w
               end
               is_holder = true
             end
-          elseif w == -2 or blen >= cur then
+          else
             row_slow = true
           end
 
@@ -789,7 +749,7 @@ local function worker_entry(
                 break
               end
               rel = rel + 1
-              local nf_k, still_inq, np = scan_line_into_ml(data, pos, q, true, w_used, allow_prune)
+              local nf_k, still_inq, np = scan_line_into_ml(data, pos, q, true, w_used)
               pos = np
               ml_nf[rel] = nf_k
               w_used = w_used + nf_k
@@ -846,15 +806,15 @@ local function worker_entry(
                 local c_slow = false
                 for j = 0, rnf - 1 do
                   local cw_v = ml_w[w_off + j]
-                  local c_cur = bmax[sk + j]
                   if cw_v >= 0 then
+                    local c_cur = bmax[sk + j]
                     if cw_v >= c_cur then
                       if cw_v > c_cur then
                         bmax[sk + j] = cw_v
                       end
                       c_holder = true
                     end
-                  elseif cw_v == -2 or ml_blen[w_off + j] >= c_cur then
+                  else
                     c_slow = true
                   end
                 end
@@ -1274,7 +1234,6 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
   local comment_lines = scanner._comment_lines or 0
   local max_lookahead = scanner._max_lookahead
   local expected_ncols = scanner._expected_ncols or 0
-  local allow_prune = vim.o.isprint == "@,161-255" and 1 or 0
   local nblocks = math.floor((nrows + CAP - 1) / CAP)
   local first_bidx = math.floor((start_lnum - 1) / CAP) + 1
   local blocks = store.blocks
@@ -1436,7 +1395,6 @@ function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines, work
     j.expected_ncols = expected_ncols
     j.delim = delim
     j.quote = quote
-    j.allow_prune = allow_prune
     j.had_error = 0
     in_flight = in_flight + 1
     signal_worker(p, w)
