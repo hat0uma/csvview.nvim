@@ -412,4 +412,42 @@ describe("differential scanner verification", function()
       end
     end
   end)
+
+  it("matches reference parser on heavy multi-block multiline CSV with emoji, combining marks, and comments", function()
+    local lines = { "id,title,desc,assignee,status" }
+    for rec = 1, 350 do
+      lines[#lines + 1] = string.format('%d,日本語タイトル%d,"## Summary / 概要', rec, rec)
+      lines[#lines + 1] = 'Line 2 with escaped ""quotes"" and commas, a, b'
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "## Not a comment inside multiline quote"
+      lines[#lines + 1] = "// Also not a comment"
+      if rec % 5 == 0 then
+        lines[#lines + 1] = "Unicode: café, cafe\204\129, 😀, 👨‍👩‍👧, ⚠️, ｶﾀｶﾅ"
+      else
+        lines[#lines + 1] = "Normal continuation line " .. rec
+      end
+      lines[#lines + 1] = 'Closing line",佐藤 / user' .. rec .. ",open"
+    end
+    -- Insert an actual comment outside quotes between records
+    table.insert(lines, 1002, "# real comment line")
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#", "//" }, max_lookahead = 20 },
+    }, "heavy multi-block multiline + emoji + comments")
+  end)
+
+  it("recovers cleanly from max_lookahead truncation across a 1024-line block boundary", function()
+    local lines = { "a,b,c" }
+    for i = 2, 2500 do
+      lines[i] = string.format("r%d,v%d,%d", i, i, i)
+    end
+    -- Open quote at line 1020, close at line 1030, with max_lookahead=6 -> truncates at 1026 inside block 2!
+    lines[1020] = 'x,"open_before_boundary'
+    for i = 1021, 1029 do
+      lines[i] = "cont_" .. i
+    end
+    lines[1030] = 'late_close",z'
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', max_lookahead = 6 },
+    }, "cross-block max_lookahead truncation")
+  end)
 end)
