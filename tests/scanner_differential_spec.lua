@@ -279,6 +279,28 @@ describe("differential scanner verification", function()
     }, "5000-line cross-block multiline seam")
   end)
 
+  it("matches reference parser on wide lines (>500B, >40 cols) and scattered multiline across blocks", function()
+    local parts = {}
+    for c = 1, 45 do
+      parts[c] = string.format("col_%02d_value_123", c)
+    end
+    local wide_row = table.concat(parts, ",")
+    local lines = {}
+    for i = 1, 5000 do
+      lines[i] = wide_row
+    end
+    lines[100] = 'a,"ml_block0_start'
+    lines[101] = 'ml_block0_end",b'
+    lines[2048] = 'x,"ml_cross_block2_start'
+    lines[2049] = "ml_middle,with,commas"
+    lines[2050] = 'ml_cross_block2_end",y'
+    lines[4095] = 'p,"ml_block4_start'
+    lines[4096] = 'ml_block4_end",q'
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', max_lookahead = 10 },
+    }, "5000-line wide + scattered multiline")
+  end)
+
   it("matches reference parser on seeded random fuzz inputs", function()
     local tokens = {
       "abc",

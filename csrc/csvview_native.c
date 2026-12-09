@@ -26,15 +26,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CSVVIEW_ABI_VERSION 1u
+#define CSVVIEW_ABI_VERSION 2u
 
 #define ROWS 1024u
 #define WORDS (ROWS / 32u)
 #define SLOTS 16u
-#define SLOT_BYTES (256u * 1024u)
+#define SLOT_INIT_BYTES (256u * 1024u)
+#define SLOT_MAX_BYTES (32u * 1024u * 1024u)
 #define MAX_WORKERS 8u
-#define CHUNKS 8u
 #define LOCAL_COLS 32u
+#define STACK_COLS 256u
 #define FULL UINT32_MAX
 #define OFFLINE UINT32_MAX
 
@@ -57,7 +58,7 @@ typedef struct {
   uint8_t flags[ROWS];
 } BlockLines;
 
-/* Compact hot block (~300 bytes) — 98 blocks = ~29 KB, stays hot in L1/L2 cache. */
+/* Compact hot block (~300 bytes) — stays hot in L1/L2 cache. */
 typedef struct {
   int32_t *max;
   uint32_t cap;
@@ -76,6 +77,8 @@ typedef struct {
 typedef struct {
   _Alignas(64) _Atomic uint32_t busy;
   uint32_t block;
+  uint32_t cap;
+  uint8_t owned;
   uint32_t offsets[ROWS];
   unsigned char *data;
 } Slot;
@@ -85,6 +88,7 @@ typedef struct {
   uint32_t blocks_cap;
   uint32_t start_lnum;
   uint32_t nrows;
+  uint32_t total_lines;
   uint32_t nblocks;
   void *buf;
   GetLine get;
@@ -135,7 +139,7 @@ static inline void wait_value(_Atomic uint32_t *addr, uint32_t old) {
 #endif
 
 static inline uint32_t low_bits(unsigned count) {
-  return count == 32 ? FULL : (UINT32_C(1) << count) - 1u;
+  return count >= 32u ? FULL : (UINT32_C(1) << count) - 1u;
 }
 
 static inline unsigned char logical_byte(unsigned char c) {
@@ -249,10 +253,12 @@ static bool ensure_cols(Block *b, uint32_t need) {
     cap = need;
   }
   if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(int32_t)) {
+    b->oom = 1;
     return false;
   }
   int32_t *next = malloc((size_t)cap * sizeof(*next));
   if (!next) {
+    b->oom = 1;
     return false;
   }
   memcpy(next, b->max, b->cap * sizeof(*next));
@@ -377,9 +383,41 @@ static inline uint32_t block_count(const Engine *e, uint32_t block) {
   return left < ROWS ? left : ROWS;
 }
 
+/* Worker-safe BMP width calculation for a field containing non-ASCII bytes.
+ * Returns FULL if any control byte, tab, invalid/4-byte UTF-8, or unknown/unsafe codepoint. */
+static inline uint32_t field_width_worker(const unsigned char *s, uint32_t start, uint32_t end,
+                                          const uint8_t *cw) {
+  uint32_t w = 0;
+  uint32_t i = start;
+  while (i < end) {
+    unsigned char b = s[i];
+    if (b < 0x80u) {
+      if (b < 0x20u || b == 0x7Fu) {
+        return FULL;
+      }
+      ++w;
+      ++i;
+    } else {
+      unsigned cp;
+      unsigned size = decode_bmp(s + i, end - i, &cp);
+      if (!size) {
+        return FULL;
+      }
+      uint8_t tag = cw[cp];
+      if (!tag || tag == 255) {
+        return FULL;
+      }
+      w += (uint32_t)(tag - 1u);
+      i += size;
+    }
+  }
+  return w;
+}
+
 /* =========================================================================
  * AVX2 + PCLMULQDQ functions — strictly isolated with target("avx2,pclmul")
- * so NO YMM/AVX2 instructions are emitted into baseline fallback code!
+ * so NO YMM/AVX2 instructions are emitted into baseline fallback code.
+ * Supports UNLIMITED line lengths and UNLIMITED column counts!
  * ========================================================================= */
 #if CSVVIEW_CAN_AVX2
 static inline const unsigned char *align_down32(const unsigned char *p) {
@@ -437,58 +475,37 @@ static uint32_t copy_line_avx2(unsigned char *dst, uint32_t capacity, const unsi
   }
 }
 
-static inline uint32_t masked_width(const unsigned char *s, uint32_t start, uint32_t end,
-                                    const uint32_t *special, const uint8_t *cw) {
-  uint32_t w = end - start;
-  while (start < end) {
-    uint32_t chunk = start / 32u;
-    uint32_t mask = special[chunk] & ~low_bits(start % 32u);
-    if (!mask) {
-      start = (chunk + 1u) * 32u;
-      continue;
-    }
-    uint32_t at = chunk * 32u + (unsigned)__builtin_ctz(mask);
-    if (at >= end) {
-      break;
-    }
-    unsigned cp;
-    unsigned size = decode_bmp(s + at, end - at, &cp);
-    if (!size) {
-      return FULL;
-    }
-    uint8_t tag = cw[cp];
-    if (!tag || tag == 255) {
-      return FULL;
-    }
-    w = w - size + tag - 1u;
-    start = at + size;
-  }
-  return w;
-}
-
 CSVVIEW_AVX2_TARGET
 static unsigned scan_vec_avx2(const Engine *e, Block *b, uint32_t row, const unsigned char *line) {
   const unsigned char *a = align_down32(line);
-  uint32_t start = (uint32_t)(line - a);
-  uint32_t live = ~low_bits(start);
+  uint32_t line_start = (uint32_t)(line - a);
+  uint32_t live = ~low_bits(line_start);
   uint32_t carry = 0;
-  uint32_t bad[CHUNKS], delim[CHUNKS];
+
   const __m256i zero = _mm256_setzero_si256();
   const __m256i vdelim = _mm256_set1_epi8((char)e->delim[0]);
   const __m256i vquote = _mm256_set1_epi8((char)e->quote);
   const __m256i min_ascii = _mm256_set1_epi8(32);
   const __m256i del_ascii = _mm256_set1_epi8(127);
   const __m128i ones = _mm_set1_epi8(-1);
-  uint32_t total_delims = 0, length = 0, used = 0;
 
-  for (; used < CHUNKS; ++used) {
-    __m256i bytes = _mm256_load_si256((const __m256i *)(a + used * 32u));
+  uint32_t stack_widths[STACK_COLS];
+  uint32_t nf = 0;
+  uint32_t field_start = line_start;
+  bool field_bad = false;
+  bool holder = false;
+  bool flushed_to_block = false;
+  uint32_t vec_base = 0;
+
+  for (;; vec_base += 32u) {
+    __m256i bytes = _mm256_load_si256((const __m256i *)(a + vec_base));
     uint32_t nul = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, zero)) & live;
+    uint32_t end_in_vec = 32u;
     if (nul) {
-      unsigned end = (unsigned)__builtin_ctz(nul);
-      live &= low_bits(end);
-      length = used * 32u + end;
+      end_in_vec = (unsigned)__builtin_ctz(nul);
+      live &= low_bits(end_in_vec);
     }
+
     uint32_t quotes = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, vquote)) & live;
     uint32_t inside = carry;
     if (quotes) {
@@ -496,61 +513,103 @@ static unsigned scan_vec_avx2(const Engine *e, Block *b, uint32_t row, const uns
       inside ^= (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(input, ones, 0));
     }
     carry = 0u - (inside >> 31);
-    delim[used] =
+
+    uint32_t delim_mask =
         (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, vdelim)) & live & ~inside;
-    total_delims |= delim[used];
     __m256i abnormal =
         _mm256_or_si256(_mm256_cmpgt_epi8(min_ascii, bytes), _mm256_cmpeq_epi8(del_ascii, bytes));
-    bad[used] = (uint32_t)_mm256_movemask_epi8(abnormal) & live;
-    if (nul) {
-      break;
-    }
-    live = FULL;
-  }
+    uint32_t bad_mask = (uint32_t)_mm256_movemask_epi8(abnormal) & live;
 
-  if (used == CHUNKS) {
-    return FAST_SLOW;
-  }
-  if (carry) {
-    return FAST_SEAM;
-  }
-  if (start == length) {
-    finish_row_single(b, row, 0, false);
-    return FAST_OK;
-  }
-
-  uint32_t widths[LOCAL_COLS];
-  uint32_t nf = 0;
-  if (total_delims) {
-    for (uint32_t i = 0; i <= used; ++i) {
-      uint32_t mask = delim[i];
-      while (mask) {
-        if (nf == LOCAL_COLS - 1u) {
-          return FAST_SLOW;
-        }
-        uint32_t end = i * 32u + (unsigned)__builtin_ctz(mask);
-        uint32_t w = masked_width(a, start, end, bad, e->cw);
+    while (delim_mask) {
+      unsigned dpos = (unsigned)__builtin_ctz(delim_mask);
+      uint32_t field_end = vec_base + dpos;
+      unsigned cur_in_vec = field_start > vec_base ? (field_start - vec_base) : 0u;
+      uint32_t seg_bad = bad_mask & (low_bits(dpos) & ~low_bits(cur_in_vec));
+      uint32_t w;
+      if (field_bad || seg_bad) {
+        w = field_width_worker(a, field_start, field_end, e->cw);
         if (w == FULL) {
           return FAST_SLOW;
         }
-        widths[nf++] = w;
-        start = end + 1u;
-        mask &= mask - 1u;
+      } else {
+        w = field_end - field_start;
       }
-    }
-  }
-  uint32_t w = masked_width(a, start, length, bad, e->cw);
-  if (w == FULL) {
-    return FAST_SLOW;
-  }
-  widths[nf++] = w;
 
-  bool holder = false;
-  for (uint32_t col = 0; col < nf; ++col) {
-    update_width(b, col, (int32_t)widths[col], &holder);
+      if (!flushed_to_block) {
+        if (nf < STACK_COLS) {
+          stack_widths[nf++] = w;
+        } else {
+          if (!ensure_cols(b, nf + 1u)) {
+            return FAST_SLOW;
+          }
+          for (uint32_t c = 0; c < nf; ++c) {
+            update_width(b, c, (int32_t)stack_widths[c], &holder);
+          }
+          update_width(b, nf, (int32_t)w, &holder);
+          ++nf;
+          flushed_to_block = true;
+        }
+      } else {
+        if (!ensure_cols(b, nf + 1u)) {
+          return FAST_SLOW;
+        }
+        update_width(b, nf, (int32_t)w, &holder);
+        ++nf;
+      }
+
+      field_start = field_end + 1u;
+      field_bad = false;
+      delim_mask &= delim_mask - 1u;
+    }
+
+    if (nul) {
+      if (carry) {
+        return FAST_SEAM;
+      }
+      uint32_t length = vec_base + end_in_vec;
+      if (line_start == length) {
+        finish_row_single(b, row, 0, false);
+        return FAST_OK;
+      }
+      unsigned cur_in_vec = field_start > vec_base ? (field_start - vec_base) : 0u;
+      uint32_t seg_bad =
+          cur_in_vec < end_in_vec ? (bad_mask & (low_bits(end_in_vec) & ~low_bits(cur_in_vec))) : 0u;
+      uint32_t w;
+      if (field_bad || seg_bad) {
+        w = field_width_worker(a, field_start, length, e->cw);
+        if (w == FULL) {
+          return FAST_SLOW;
+        }
+      } else {
+        w = length - field_start;
+      }
+
+      if (!flushed_to_block) {
+        if (!ensure_cols(b, nf + 1u)) {
+          return FAST_SLOW;
+        }
+        for (uint32_t c = 0; c < nf; ++c) {
+          update_width(b, c, (int32_t)stack_widths[c], &holder);
+        }
+        update_width(b, nf, (int32_t)w, &holder);
+        ++nf;
+      } else {
+        if (!ensure_cols(b, nf + 1u)) {
+          return FAST_SLOW;
+        }
+        update_width(b, nf, (int32_t)w, &holder);
+        ++nf;
+      }
+      finish_row_single(b, row, nf, holder);
+      return FAST_OK;
+    }
+
+    unsigned cur_in_vec = field_start > vec_base ? (field_start - vec_base) : 0u;
+    if (cur_in_vec < 32u && (bad_mask & ~low_bits(cur_in_vec))) {
+      field_bad = true;
+    }
+    live = FULL;
   }
-  finish_row_single(b, row, nf, holder);
-  return FAST_OK;
 }
 #endif
 
@@ -575,6 +634,50 @@ static inline uint32_t copy_line(const Engine *e, unsigned char *dst, uint32_t c
 #endif
   (void)e;
   return copy_line_scalar(dst, cap, src);
+}
+
+static bool grow_slot(Slot *slot, uint32_t min_cap) {
+  if (min_cap > SLOT_MAX_BYTES) {
+    return false;
+  }
+  uint64_t cap = (uint64_t)slot->cap * 2u;
+  if (cap < min_cap) {
+    cap = min_cap;
+  }
+  if (cap > SLOT_MAX_BYTES) {
+    cap = SLOT_MAX_BYTES;
+  }
+  unsigned char *buf = malloc((size_t)cap);
+  if (!buf) {
+    return false;
+  }
+  memcpy(buf, slot->data, slot->cap);
+  if (slot->owned) {
+    free(slot->data);
+  }
+  slot->data = buf;
+  slot->cap = (uint32_t)cap;
+  slot->owned = 1;
+  return true;
+}
+
+static void pack_slot_block(const Engine *e, Slot *slot, uint32_t block_idx) {
+  slot->block = block_idx;
+  uint32_t n = block_count(e, block_idx);
+  uint32_t used = 0;
+  uint32_t base_lnum = e->start_lnum + block_idx * ROWS;
+  for (uint32_t row = 0; row < n; ++row) {
+    const unsigned char *s = e->get(e->buf, (int32_t)(base_lnum + row));
+    uint32_t copied = copy_line(e, slot->data + used, slot->cap - used, s);
+    if (!copied) {
+      size_t need = strlen((const char *)s) + 1u;
+      if (need <= SLOT_MAX_BYTES - used && grow_slot(slot, (uint32_t)(used + need))) {
+        copied = copy_line(e, slot->data + used, slot->cap - used, s);
+      }
+    }
+    slot->offsets[row] = copied ? used : OFFLINE;
+    used += copied;
+  }
 }
 
 static void prewarm(Engine *e) {
@@ -711,9 +814,9 @@ static unsigned scan_row_worker_scalar(const Engine *e, Block *b, uint32_t row,
     finish_row_single(b, row, 0, false);
     return FAST_OK;
   }
-  uint32_t widths[LOCAL_COLS];
+  uint32_t widths[STACK_COLS];
   uint32_t nf = 0, start = 0, pos = 0;
-  bool quoted = false;
+  bool quoted = false, holder = false, flushed = false;
   unsigned char d0 = e->delim[0], q = e->quote;
   while (pos < n) {
     unsigned char c = line[pos];
@@ -724,21 +827,35 @@ static unsigned scan_row_worker_scalar(const Engine *e, Block *b, uint32_t row,
       }
       quoted = !quoted;
     } else if (!quoted && c == d0) {
-      if (nf >= LOCAL_COLS - 1u) return FAST_SLOW;
-      uint32_t w = scalar_field_width((Engine *)e, line, start, pos, false);
+      uint32_t w = field_width_worker(line, start, pos, e->cw);
       if (w == FULL) return FAST_SLOW;
-      widths[nf++] = w;
+      if (!flushed) {
+        if (nf < STACK_COLS) {
+          widths[nf++] = w;
+        } else {
+          if (!ensure_cols(b, nf + 1u)) return FAST_SLOW;
+          for (uint32_t col = 0; col < nf; ++col) update_width(b, col, (int32_t)widths[col], &holder);
+          update_width(b, nf++, (int32_t)w, &holder);
+          flushed = true;
+        }
+      } else {
+        if (!ensure_cols(b, nf + 1u)) return FAST_SLOW;
+        update_width(b, nf++, (int32_t)w, &holder);
+      }
       start = pos + 1u;
     }
     ++pos;
   }
   if (quoted) return FAST_SEAM;
-  uint32_t w = scalar_field_width((Engine *)e, line, start, n, false);
+  uint32_t w = field_width_worker(line, start, n, e->cw);
   if (w == FULL) return FAST_SLOW;
-  widths[nf++] = w;
-  bool holder = false;
-  for (uint32_t col = 0; col < nf; ++col) {
-    update_width(b, col, (int32_t)widths[col], &holder);
+  if (!flushed) {
+    if (!ensure_cols(b, nf + 1u)) return FAST_SLOW;
+    for (uint32_t col = 0; col < nf; ++col) update_width(b, col, (int32_t)widths[col], &holder);
+    update_width(b, nf++, (int32_t)w, &holder);
+  } else {
+    if (!ensure_cols(b, nf + 1u)) return FAST_SLOW;
+    update_width(b, nf++, (int32_t)w, &holder);
   }
   finish_row_single(b, row, nf, holder);
   return FAST_OK;
@@ -837,16 +954,30 @@ static bool repair_block(Engine *e, uint32_t index) {
   return !b->oom;
 }
 
-static bool scan_records(Engine *e) {
+/* Localized serial record scan starting at `start_block` (row 0, quoted = false).
+ * If `can_rejoin` is true, stops as soon as `quoted == false` at a clean block boundary
+ * so already-computed parallel AVX2 blocks after the multiline seam are preserved!
+ * Sets `*out_next_block` to the next unverified block, and `*out_scanned` to total valid rows
+ * if a multiline record stayed open across a non-EOF slice boundary. */
+static bool scan_records_from(Engine *e, uint32_t start_block, bool can_rejoin,
+                              uint32_t *out_next_block, uint32_t *out_scanned) {
   bool quoted = false;
-  uint32_t first = 0, base = 0;
+  uint32_t first = start_block * ROWS;
+  uint32_t base = 0;
   bool check_comments = (e->comment_lines != 0 || e->ncomments != 0);
-  for (uint32_t i = 0; i < e->nrows; ++i) {
-    Block *b = &e->blocks[i / ROWS];
+  uint32_t start_row = start_block * ROWS;
+
+  for (uint32_t i = start_row; i < e->nrows; ++i) {
+    uint32_t bidx = i / ROWS;
     uint32_t row = i % ROWS;
     if (row == 0) {
-      reset_block(b);
+      if (can_rejoin && bidx > start_block && !quoted) {
+        *out_next_block = bidx;
+        return true;
+      }
+      reset_block(&e->blocks[bidx]);
     }
+    Block *b = &e->blocks[bidx];
     uint32_t lnum = e->start_lnum + i;
     const unsigned char *s = e->get(e->buf, (int32_t)lnum);
     bool incoming = quoted;
@@ -872,8 +1003,18 @@ static bool scan_records(Engine *e) {
       continue;
     }
 
-    bool hit_limit = quoted && (i + 1u >= e->nrows || i - first >= e->lookahead);
+    bool at_eof = (lnum >= e->total_lines);
+    bool hit_limit = quoted && (at_eof || (i - first >= e->lookahead));
     bool still_open = quoted && !hit_limit;
+
+    /* If a multiline record stays open past the end of a non-EOF slice, stop cleanly at the
+     * block boundary before `first` so the caller hands that seam to Lua's record scanner. */
+    if (still_open && i + 1u >= e->nrows) {
+      *out_scanned = (first / ROWS) * ROWS;
+      *out_next_block = e->nblocks;
+      return true;
+    }
+
     if (!still_open) {
       uint8_t flags = hit_limit ? 0u : FLAG_TERMINATED;
       uint32_t span = i - first;
@@ -911,6 +1052,7 @@ static bool scan_records(Engine *e) {
       base = base + (nf > 0 ? nf - 1u : 0u);
     }
   }
+  *out_next_block = e->nblocks;
   return true;
 }
 
@@ -929,9 +1071,6 @@ static DWORD WINAPI worker_main(void *arg) {
       wait_value(&e->submitted, tail);
       continue;
     }
-    /* Read queue[next % SLOTS] BEFORE claiming `next` via CAS: while `e->next == next`,
-     * ticket `next`'s slot is still busy, so the producer cannot wrap SLOTS entries around
-     * and overwrite `queue[next % SLOTS]`. */
     uint32_t slot_idx = atomic_load_explicit(&e->queue[next % SLOTS], memory_order_acquire);
     if (!atomic_compare_exchange_weak_explicit(&e->next, &next, next + 1u, memory_order_acq_rel,
                                                memory_order_relaxed)) {
@@ -971,16 +1110,7 @@ static void run_pipeline(Engine *e) {
   for (uint32_t i = 0; i < e->nblocks; ++i) {
     uint32_t slot_idx = acquire_free_slot(e, &hint);
     Slot *slot = &e->slots[slot_idx];
-    slot->block = i;
-    uint32_t n = block_count(e, i);
-    uint32_t used = 0;
-    uint32_t base_lnum = e->start_lnum + i * ROWS;
-    for (uint32_t row = 0; row < n; ++row) {
-      const unsigned char *s = e->get(e->buf, (int32_t)(base_lnum + row));
-      uint32_t copied = copy_line(e, slot->data + used, SLOT_BYTES - used, s);
-      slot->offsets[row] = copied ? used : OFFLINE;
-      used += copied;
-    }
+    pack_slot_block(e, slot, i);
     atomic_store_explicit(&slot->busy, 1, memory_order_relaxed);
     atomic_store_explicit(&e->queue[ticket % SLOTS], slot_idx, memory_order_release);
     atomic_store_explicit(&e->submitted, ++ticket, memory_order_release);
@@ -1038,16 +1168,7 @@ static void run_pipeline(Engine *e) {
     pthread_mutex_unlock(&e->mu);
 
     Slot *slot = &e->slots[slot_idx];
-    slot->block = i;
-    uint32_t n = block_count(e, i);
-    uint32_t used = 0;
-    uint32_t base_lnum = e->start_lnum + i * ROWS;
-    for (uint32_t row = 0; row < n; ++row) {
-      const unsigned char *s = e->get(e->buf, (int32_t)(base_lnum + row));
-      uint32_t copied = copy_line(e, slot->data + used, SLOT_BYTES - used, s);
-      slot->offsets[row] = copied ? used : OFFLINE;
-      used += copied;
-    }
+    pack_slot_block(e, slot, i);
 
     pthread_mutex_lock(&e->mu);
     atomic_store_explicit(&slot->busy, 1, memory_order_release);
@@ -1088,7 +1209,7 @@ static bool ensure_blocks(Engine *e, uint32_t nblocks) {
   if (nblocks <= e->blocks_cap) {
     return true;
   }
-  uint32_t new_cap = e->blocks_cap ? e->blocks_cap : 128u;
+  uint32_t new_cap = e->blocks_cap ? e->blocks_cap : 256u;
   while (new_cap < nblocks) {
     new_cap *= 2u;
   }
@@ -1124,6 +1245,11 @@ API void csvview_engine_free(Engine *e) {
   for (uint32_t i = 0; i < e->workers; ++i) {
     CloseHandle(e->threads[i]);
   }
+  for (unsigned i = 0; i < SLOTS; ++i) {
+    if (e->slots[i].owned) {
+      free(e->slots[i].data);
+    }
+  }
   if (e->ring) {
     VirtualFree(e->ring, 0, MEM_RELEASE);
   }
@@ -1140,6 +1266,11 @@ API void csvview_engine_free(Engine *e) {
   pthread_mutex_destroy(&e->mu);
   pthread_cond_destroy(&e->cv_work);
   pthread_cond_destroy(&e->cv_slot);
+  for (unsigned i = 0; i < SLOTS; ++i) {
+    if (e->slots[i].owned) {
+      free(e->slots[i].data);
+    }
+  }
   free(e->ring);
 #endif
   free_blocks(e);
@@ -1190,9 +1321,9 @@ API Engine *csvview_engine_new(uint32_t workers) {
 
   if (workers > 0) {
 #ifdef _WIN32
-    e->ring = VirtualAlloc(NULL, SLOTS * SLOT_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    e->ring = VirtualAlloc(NULL, SLOTS * SLOT_INIT_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    if (posix_memalign((void **)&e->ring, 64, SLOTS * SLOT_BYTES) != 0) {
+    if (posix_memalign((void **)&e->ring, 64, SLOTS * SLOT_INIT_BYTES) != 0) {
       e->ring = NULL;
     }
 #endif
@@ -1201,7 +1332,9 @@ API Engine *csvview_engine_new(uint32_t workers) {
     }
     for (unsigned i = 0; i < SLOTS; ++i) {
       atomic_init(&e->slots[i].busy, 0);
-      e->slots[i].data = e->ring + i * SLOT_BYTES;
+      e->slots[i].data = e->ring + i * SLOT_INIT_BYTES;
+      e->slots[i].cap = SLOT_INIT_BYTES;
+      e->slots[i].owned = 0;
     }
     for (uint32_t i = 0; i < workers; ++i) {
 #ifdef _WIN32
@@ -1235,12 +1368,13 @@ fail:
 
 API int csvview_engine_scan(Engine *e, void *buf, GetLine get, UtfFn cells, UtfFn composed,
                             WidthFn width, uint8_t *cw, uint32_t start_lnum, uint32_t nrows,
-                            const unsigned char *delim, uint32_t dlen, unsigned char quote,
-                            uint32_t lookahead, uint32_t comment_lines,
+                            uint32_t total_lines, const unsigned char *delim, uint32_t dlen,
+                            unsigned char quote, uint32_t lookahead, uint32_t comment_lines,
                             const unsigned char *const *comment_prefixes,
-                            const uint32_t *comment_lens, uint32_t ncomments) {
+                            const uint32_t *comment_lens, uint32_t ncomments,
+                            uint32_t *out_scanned) {
   if (!e || !buf || !get || !cells || !composed || !width || !cw || !delim || !dlen || !nrows ||
-      nrows > INT32_MAX) {
+      !out_scanned || nrows > INT32_MAX) {
     return 0;
   }
   uint32_t nblocks = (nrows + ROWS - 1u) / ROWS;
@@ -1256,6 +1390,7 @@ API int csvview_engine_scan(Engine *e, void *buf, GetLine get, UtfFn cells, UtfF
   e->cw = cw;
   e->start_lnum = start_lnum;
   e->nrows = nrows;
+  e->total_lines = total_lines;
   e->nblocks = nblocks;
   e->delim = delim;
   e->dlen = dlen;
@@ -1277,11 +1412,15 @@ API int csvview_engine_scan(Engine *e, void *buf, GetLine get, UtfFn cells, UtfF
     }
   }
 
-  prewarm(e);
+  *out_scanned = nrows;
+  if (start_lnum == 1u) {
+    prewarm(e);
+  }
 
   if (dlen != 1u || delim[0] == quote || delim[0] == 0 || delim[0] == 10 || quote == 0 ||
       quote == 10) {
-    return scan_records(e) ? 1 : 0;
+    uint32_t next_block = 0;
+    return scan_records_from(e, 0, false, &next_block, out_scanned) ? 1 : 0;
   }
 
   if (e->workers > 0 && nrows >= ROWS * 4u) {
@@ -1292,19 +1431,25 @@ API int csvview_engine_scan(Engine *e, void *buf, GetLine get, UtfFn cells, UtfF
     }
   }
 
-  for (uint32_t i = 0; i < nblocks; ++i) {
+  uint32_t i = 0;
+  while (i < nblocks) {
     Block *block = &e->blocks[i];
     if (block->oom) {
       return 0;
     }
-    if (block->seam) {
-      return scan_records(e) ? 1 : 0;
+    if (!block->seam && block->nslow > 0) {
+      if (!repair_block(e, i)) {
+        return 0;
+      }
     }
-    if (block->nslow && !repair_block(e, i)) {
-      return 0;
-    }
     if (block->seam) {
-      return scan_records(e) ? 1 : 0;
+      uint32_t next_block = nblocks;
+      if (!scan_records_from(e, i, true, &next_block, out_scanned)) {
+        return 0;
+      }
+      i = next_block;
+    } else {
+      ++i;
     }
   }
   return 1;

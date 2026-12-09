@@ -12,7 +12,7 @@ local band = bit.band
 local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
 local BULK_BATCH_LINES = Store.CAP * 16
-local NATIVE_MAX_FULL_LINES = Store.CAP * 256
+local NATIVE_SLICE_LINES = Store.CAP * 256
 
 local function find_max_row(metrics, col, width)
   local store = metrics._store
@@ -283,21 +283,30 @@ function Metrics:step(units, budget_ns)
 
   local remaining = math.max(1, units)
   if self._bulk and budget_ns and budget_ns > 0 and units >= 50 then
-    -- Fast path: full-buffer pipelined native SIMD scan when available and within frame budget.
+    -- Chunked native SIMD pipeline: works for arbitrary file sizes (including millions of lines)
+    -- while staying within the scheduler frame budget.
     local q = queue[1]
-    if
-      native.available
-      and bptr ~= nil
-      and q
-      and #queue == 1
-      and q.s == 1
-      and q.e == total_lines
-      and total_lines <= NATIVE_MAX_FULL_LINES
-      and native.scan_full_buffer(scanner, store, bptr, total_lines)
-    then
-      self._changed[#self._changed + 1] = { s = 1, e = total_lines }
-      table.remove(queue, 1)
-      return true
+    if native.available and bptr ~= nil and q and store._uniform and (q.s - 1) % Store.CAP == 0 then
+      local avail = q.e - q.s + 1
+      local is_tail = q.s + avail - 1 == total_lines
+      if is_tail or avail >= Store.CAP then
+        local slice_rows = math.min(avail, NATIVE_SLICE_LINES)
+        if q.s + slice_rows - 1 < total_lines then
+          slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
+        end
+        if slice_rows > 0 then
+          local scanned = native.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines)
+          if scanned and scanned > 0 then
+            q.orig_s = q.orig_s or q.s
+            q.s = q.s + scanned
+            if q.s > q.e then
+              self._changed[#self._changed + 1] = { s = q.orig_s, e = q.s - 1 }
+              table.remove(queue, 1)
+            end
+            return #queue == 0
+          end
+        end
+      end
     end
     remaining = math.max(remaining, BULK_BATCH_LINES)
   end

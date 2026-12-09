@@ -4,7 +4,8 @@ local ffi = require("ffi")
 local width_mod = require("csvview.width")
 
 local C = ffi.C
-local COMMENT, SINGLE, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_CONT
+local CAP = Store.CAP
+local COMMENT, ML_CONT = Store.COMMENT, Store.ML_CONT
 local ensure_bmax = Store.ensure_bmax
 local materialize_lazy_block = Store.materialize_lazy_block
 
@@ -13,6 +14,7 @@ local M = {
   has_avx2 = false,
 }
 
+local ABI_VERSION = 2
 local lib = nil
 local engine = nil
 
@@ -26,6 +28,7 @@ local out_kind = ffi.new("const uint8_t *[1]")
 local out_flags = ffi.new("const uint8_t *[1]")
 local out_uniform = ffi.new("uint8_t[1]")
 local out_uniform_nf = ffi.new("uint32_t[1]")
+local out_scanned = ffi.new("uint32_t[1]")
 
 local c_get_fn = nil
 local c_cells_fn = nil
@@ -81,6 +84,7 @@ local function init()
       uint8_t *cw,
       uint32_t start_lnum,
       uint32_t nrows,
+      uint32_t total_lines,
       const unsigned char *delim,
       uint32_t dlen,
       unsigned char quote,
@@ -88,7 +92,8 @@ local function init()
       uint32_t comment_lines,
       const unsigned char *const *comment_prefixes,
       const uint32_t *comment_lens,
-      uint32_t ncomments
+      uint32_t ncomments,
+      uint32_t *out_scanned
     );
     uint32_t csvview_engine_block(
       const CsvViewEngine *e,
@@ -118,7 +123,7 @@ local function init()
   local abi_ok, abi_ver = pcall(function()
     return loaded.csvview_engine_abi_version()
   end)
-  if not abi_ok or abi_ver ~= 1 then
+  if not abi_ok or abi_ver ~= ABI_VERSION then
     return false
   end
 
@@ -161,23 +166,27 @@ local function get_engine()
   return engine
 end
 
---- Run a full-buffer native scan and populate `store`'s lazy blocks directly.
---- Returns true on success, false if caller should fall back to LuaJIT scanner.
+--- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` using the native SIMD pipeline
+--- and populate `store.blocks[first_bidx .. first_bidx + scanned_blocks - 1]` directly.
+--- Returns the number of cleanly committed lines (`0..nrows`, always ending on a record boundary),
+--- or nil on error/unavailable so caller falls back to the LuaJIT scanner.
 ---@param scanner CsvView.Scanner
 ---@param store CsvView.Store
 ---@param bptr ffi.cdata*
+---@param start_lnum integer 1-based, must satisfy `(start_lnum - 1) % Store.CAP == 0`
+---@param nrows integer
 ---@param total_lines integer
----@return boolean
-function M.scan_full_buffer(scanner, store, bptr, total_lines)
-  if not M.available or bptr == nil or total_lines <= 0 or not store._uniform then
-    return false
+---@return integer? scanned_lines
+function M.scan_range(scanner, store, bptr, start_lnum, nrows, total_lines)
+  if not M.available or bptr == nil or nrows <= 0 or not store._uniform then
+    return nil
   end
-  if scanner._custom_is_comment then
-    return false
+  if (start_lnum - 1) % CAP ~= 0 or scanner._custom_is_comment then
+    return nil
   end
   local eng = get_engine()
   if eng == nil then
-    return false
+    return nil
   end
 
   local ncomments = scanner._ncomments
@@ -193,6 +202,7 @@ function M.scan_full_buffer(scanner, store, bptr, total_lines)
     end
   end
 
+  out_scanned[0] = 0
   local ok = lib.csvview_engine_scan(
     eng,
     bptr,
@@ -201,7 +211,8 @@ function M.scan_full_buffer(scanner, store, bptr, total_lines)
     c_composed_fn,
     c_width_fn,
     width_mod.table,
-    1,
+    start_lnum,
+    nrows,
     total_lines,
     scanner._delim_ffi,
     scanner._delim_len,
@@ -210,22 +221,29 @@ function M.scan_full_buffer(scanner, store, bptr, total_lines)
     scanner._comment_lines or 0,
     c_prefixes,
     c_lens,
-    ncomments
+    ncomments,
+    out_scanned
   )
   if ok == 0 then
-    return false
+    return nil
+  end
+
+  local scanned = out_scanned[0]
+  if scanned == 0 then
+    return 0
   end
 
   local blocks = store.blocks
-  local nblocks = #blocks
-  local total_cont = 0
-  local total_comment = 0
+  local first_bidx = math.floor((start_lnum - 1) / CAP) + 1
+  local nblocks = math.floor((scanned + CAP - 1) / CAP)
+  local added_cont = 0
+  local added_comment = 0
 
-  for bidx = 1, nblocks do
-    local block = blocks[bidx]
+  for i = 0, nblocks - 1 do
+    local block = blocks[first_bidx + i]
     local nc = lib.csvview_engine_block(
       eng,
-      bidx - 1,
+      i,
       out_bmax,
       out_holders,
       out_nf,
@@ -276,17 +294,17 @@ function M.scan_full_buffer(scanner, store, bptr, total_lines)
       end
       block.ncont = ncont
       block.ncomment = ncomment
-      total_cont = total_cont + ncont
-      total_comment = total_comment + ncomment
+      added_cont = added_cont + ncont
+      added_comment = added_comment + ncomment
     end
   end
 
-  store.ncont = total_cont
-  store.ncomment = total_comment
-  if total_cont > 0 or total_comment > 0 then
-    store:_dirty(1)
+  if added_cont > 0 or added_comment > 0 then
+    store.ncont = store.ncont + added_cont
+    store.ncomment = store.ncomment + added_comment
+    store:_dirty(first_bidx)
   end
-  return true
+  return scanned
 end
 
 return M
