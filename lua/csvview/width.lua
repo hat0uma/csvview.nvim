@@ -1,12 +1,12 @@
 --- Three-tier display-width engine matching Neovim's `strdisplaywidth` / `linetabsize_col`:
 ---   - Tier 0 (ASCII fast path): printable ASCII bytes (`0x20..0x7E`) have width = byte length.
----   - Tier 1 (BMP codepoint cache `cw[65536]`): decodes 2/3-byte UTF-8 in LuaJIT and looks up
+---   - Tier 1 (BMP codepoint cache `cw[0x10000]`): decodes 2/3-byte UTF-8 in LuaJIT and looks up
 ---     codepoints lazily learned from Neovim (`utf_ptr2cells` / `utfc_ptr2len` / `linetabsize_col`).
----     Values: `0` = uncached, `255` = unsafe/context-sensitive, else `cells + 1`.
+---     Values: `CACHE_EMPTY` = uncached, `CACHE_UNSAFE` = context-sensitive, else `cells + CACHE_WIDTH_BIAS`.
 ---   - Tier 2 (fallback): calls Neovim's `linetabsize_col` (or `vim.fn.strdisplaywidth`) for tabs,
 ---     control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive codepoints.
 ---
---- Why Tier 1 (`cw[65536]`) cannot simply be replaced by Tier 0 + `linetabsize_col`:
+--- Why Tier 1 (`cw[0x10000]`) cannot simply be replaced by Tier 0 + `linetabsize_col`:
 ---   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `linetabsize_col` because it is
 ---      main-thread-only and reads editor/window state (`curwin`). Without the shared read-only
 ---      `cw` table, every row containing any non-ASCII character (e.g. CJK/UTF-8) would be deferred
@@ -22,9 +22,52 @@ local ffi = require("ffi")
 local band, bor, lshift = bit.band, bit.bor, bit.lshift
 local C = ffi.C
 
+-- BMP cache layout (`uint8_t[0x10000]`, indexed by Unicode codepoint U+0000..U+FFFF).
+local BMP_SIZE = 0x10000
+local CACHE_EMPTY = 0 -- not yet probed via Neovim
+local CACHE_UNSAFE = 255 -- must always fall back to Tier 2 (`linetabsize_col`)
+local CACHE_WIDTH_BIAS = 1 -- stored value = `cells + 1` so valid widths never collide with `CACHE_EMPTY`
+local MAX_SAFE_CELLS = 4 -- reject abnormally wide control/escape expansions from caching
+
+-- ASCII & memline byte constants.
+local ASCII_PRINT_MIN = 0x20 -- ' ' (first printable ASCII)
+local ASCII_DEL = 0x7F -- DEL control character
+local ASCII_LIMIT = 0x80 -- first non-ASCII byte
+local ASCII_PROBE = string.byte("a") -- neutral base char for combining-mark probing
+local MEMLINE_NUL = 0x0A -- Neovim memline encodes embedded NUL bytes as LF (`\n`)
+
+-- UTF-8 decoding constants (RFC 3629).
+local UTF8_CONT_MASK = 0xC0 -- top 2 bits of a continuation byte (`10xxxxxx`)
+local UTF8_CONT_TAG = 0x80
+local UTF8_CONT_DATA = 0x3F -- lower 6 payload bits of a continuation byte
+local UTF8_2B_MIN = 0xC2 -- 0xC0..0xC1 are overlong 2-byte prefixes
+local UTF8_2B_DATA = 0x1F -- lower 5 payload bits of a 2-byte lead byte
+local UTF8_3B_MIN = 0xE0 -- 3-byte lead range: 0xE0..0xEF
+local UTF8_3B_DATA = 0x0F -- lower 4 payload bits of a 3-byte lead byte
+local UTF8_4B_MIN = 0xF0 -- 4-byte lead (>= U+10000, non-BMP) always falls back to Tier 2
+local UTF8_3B_CP_MIN = 0x0800 -- smallest valid codepoint for 3-byte UTF-8 (rejects overlong)
+local UTF16_SURROGATE_MIN = 0xD800 -- UTF-16 surrogates are invalid in UTF-8
+local UTF16_SURROGATE_MAX = 0xDFFF
+
+-- Unicode BMP blocks that are context-sensitive (joining, combining, variation selectors, controls)
+-- and therefore must never be cached as standalone fixed-width codepoints.
+local C1_CTRL_END = 0x00A0 -- U+0080..U+009F: C1 controls (display depends on 'isprint')
+local HANGUL_JAMO_MIN = 0x1100 -- U+1100..U+11FF: Hangul Jamo (L/V/T conjoin across codepoints)
+local HANGUL_JAMO_MAX = 0x11FF
+local GEN_PUNCT_MIN = 0x2000 -- U+2000..U+206F: General Punctuation (ZWJ/ZWNJ, bidi/format controls)
+local GEN_PUNCT_MAX = 0x206F
+local HANGUL_EXT_A_MIN = 0xA960 -- U+A960..U+A97F: Hangul Jamo Extended-A
+local HANGUL_EXT_A_MAX = 0xA97F
+local HANGUL_EXT_B_MIN = 0xD7B0 -- U+D7B0..U+D7FF: Hangul Jamo Extended-B
+local HANGUL_EXT_B_MAX = 0xD7FF
+local VAR_SEL_MIN = 0xFE00 -- U+FE00..U+FE0F: Variation Selectors (e.g. VS16 widens preceding emoji)
+local VAR_SEL_MAX = 0xFE0F
+local BOM_CP = 0xFEFF -- U+FEFF: BOM / Zero Width No-Break Space
+local SPECIALS_MIN = 0xFFF0 -- U+FFF0..U+FFFF: Specials (annotations, replacement char)
+
 local M = {}
 
-local cw = ffi.new("uint8_t[?]", 65536)
+local cw = ffi.new("uint8_t[?]", BMP_SIZE)
 M.table = cw
 
 local buf_size = 8192
@@ -58,9 +101,23 @@ local last_ambiwidth = nil
 local last_isprint = nil
 local last_emoji = nil
 
+--- Check whether a BMP codepoint lies outside known context-sensitive Unicode blocks.
+---@param cp integer
+---@return boolean
+local function is_cacheable_bmp(cp)
+  return cp >= C1_CTRL_END
+    and not (cp >= HANGUL_JAMO_MIN and cp <= HANGUL_JAMO_MAX)
+    and not (cp >= GEN_PUNCT_MIN and cp <= GEN_PUNCT_MAX)
+    and not (cp >= HANGUL_EXT_A_MIN and cp <= HANGUL_EXT_A_MAX)
+    and not (cp >= HANGUL_EXT_B_MIN and cp <= HANGUL_EXT_B_MAX)
+    and not (cp >= VAR_SEL_MIN and cp <= VAR_SEL_MAX)
+    and cp ~= BOM_CP
+    and cp < SPECIALS_MIN
+end
+
 --- Reset the BMP codepoint width cache (e.g. at buffer parse start or option change).
 function M.reset()
-  ffi.fill(cw, 65536, 0)
+  ffi.fill(cw, BMP_SIZE, CACHE_EMPTY)
   last_ambiwidth = vim.o.ambiwidth
   last_isprint = vim.o.isprint
   last_emoji = vim.o.emoji
@@ -70,54 +127,44 @@ end
 function M.sync_options()
   local aw, ip, em = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
   if aw ~= last_ambiwidth or ip ~= last_isprint or em ~= last_emoji then
-    ffi.fill(cw, 65536, 0)
+    ffi.fill(cw, BMP_SIZE, CACHE_EMPTY)
     last_ambiwidth = aw
     last_isprint = ip
     last_emoji = em
   end
 end
 
---- Learn a BMP codepoint's display width safely via Neovim's utf_ptr2cells / utfc_ptr2len.
----@param cp integer BMP codepoint in [0x80, 0xFFFF]
+--- Learn a BMP codepoint's display width safely via Neovim's `utf_ptr2cells` / `utfc_ptr2len`.
+--- Sandwiches the codepoint between neutral ASCII bytes (`'a' .. cp .. 'a'`) to reject
+--- combining marks that attach to a preceding or following character.
+---@param cp integer BMP codepoint in `[0x80, 0xFFFF]`
 ---@param p ffi.cdata* const uint8_t*
----@param idx integer byte index in p
----@param len integer 2 or 3
----@return integer encoded 255 = unsafe, else cells + 1
+---@param idx integer byte index in `p`
+---@param len integer UTF-8 byte length (2 or 3)
+---@return integer encoded `CACHE_UNSAFE` or `cells + CACHE_WIDTH_BIAS`
 function M.learn(cp, p, idx, len)
-  local v = 255
-  if
-    has_utf_cells
-    and cp >= 0xA0
-    and not (cp >= 0x1100 and cp <= 0x11FF)
-    and not (cp >= 0x2000 and cp <= 0x206F)
-    and not (cp >= 0xA960 and cp <= 0xA97F)
-    and not (cp >= 0xD7B0 and cp <= 0xD7FF)
-    and not (cp >= 0xFE00 and cp <= 0xFE0F)
-    and cp ~= 0xFEFF
-    and cp < 0xFFF0
-  then
-    probe_buf[0] = 97 -- 'a'
+  local v = CACHE_UNSAFE
+  if has_utf_cells and is_cacheable_bmp(cp) then
+    probe_buf[0] = ASCII_PROBE
     for k = 0, len - 1 do
       probe_buf[1 + k] = p[idx + k]
     end
-    probe_buf[1 + len] = 97 -- 'a'
+    probe_buf[1 + len] = ASCII_PROBE
     probe_buf[2 + len] = 0
+
     local p1 = ffi.cast(linetabsize_void, probe_buf + 1)
     local cells = C.utf_ptr2cells(p1)
-    if
-      cells > 0
-      and cells <= 4
-      and C.utfc_ptr2len(ffi.cast(linetabsize_void, probe_buf)) == 1
-      and C.utfc_ptr2len(p1) == len
-    then
+    local standalone_prev = C.utfc_ptr2len(ffi.cast(linetabsize_void, probe_buf)) == 1
+    local standalone_next = C.utfc_ptr2len(p1) == len
+    if cells > 0 and cells <= MAX_SAFE_CELLS and standalone_prev and standalone_next then
       -- Also verify linetabsize_col agrees (catches any special 'isprint' / 'listchars' cases)
       if has_linetabsize then
         probe_buf[1 + len] = 0
         if C.linetabsize_col(0, p1) == cells then
-          v = cells + 1
+          v = cells + CACHE_WIDTH_BIAS
         end
       else
-        v = cells + 1
+        v = cells + CACHE_WIDTH_BIAS
       end
     end
   end
@@ -125,11 +172,11 @@ function M.learn(cp, p, idx, len)
   return v
 end
 
---- Tier 2 fallback: exact Neovim display width via linetabsize_col (or strdisplaywidth).
+--- Tier 2 fallback: exact Neovim display width via `linetabsize_col` (or `strdisplaywidth`).
 ---@param p ffi.cdata* const uint8_t*
 ---@param s integer 0-based start offset
 ---@param e integer 0-based exclusive end offset
----@param from_memline? boolean true if p comes from ml_get_buf (where 0x0A encodes NUL)
+---@param from_memline? boolean true if `p` comes from `ml_get_buf` (where `MEMLINE_NUL` encodes NUL)
 ---@return integer
 function M.slow_width_ptr(p, s, e, from_memline)
   local len = e - s
@@ -140,8 +187,9 @@ function M.slow_width_ptr(p, s, e, from_memline)
   ffi.copy(char_buf, p + s, len)
   char_buf[len] = 0
   if from_memline then
+    -- Restore memline-encoded LF back to NUL so width truncates at NUL just like Lua strings.
     for k = 0, len - 1 do
-      if char_buf[k] == 0x0A then
+      if char_buf[k] == MEMLINE_NUL then
         char_buf[k] = 0
       end
     end
@@ -152,7 +200,7 @@ function M.slow_width_ptr(p, s, e, from_memline)
   return vim.fn.strdisplaywidth(ffi.string(char_buf, len), s)
 end
 
---- Exact display width of byte slice [s, e) of pointer p.
+--- Exact display width of byte slice `[s, e)` of pointer `p`.
 ---@param p ffi.cdata* const uint8_t*
 ---@param s integer 0-based start offset
 ---@param e integer 0-based exclusive end offset
@@ -163,50 +211,50 @@ function M.field_width_ptr(p, s, e, from_memline)
   local i = s
   while i < e do
     local b = p[i]
-    if b < 0x80 then
-      if b < 0x20 or b == 0x7F then
+    if b < ASCII_LIMIT then
+      if b < ASCII_PRINT_MIN or b == ASCII_DEL then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
       w = w + 1
       i = i + 1
-    elseif b >= 0xC2 and b < 0xE0 then
+    elseif b >= UTF8_2B_MIN and b < UTF8_3B_MIN then
       if i + 1 >= e then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
       local b1 = p[i + 1]
-      if band(b1, 0xC0) ~= 0x80 then
+      if band(b1, UTF8_CONT_MASK) ~= UTF8_CONT_TAG then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      local cp = bor(lshift(band(b, 0x1F), 6), band(b1, 0x3F))
+      local cp = bor(lshift(band(b, UTF8_2B_DATA), 6), band(b1, UTF8_CONT_DATA))
       local v = cw[cp]
-      if v == 0 then
+      if v == CACHE_EMPTY then
         v = M.learn(cp, p, i, 2)
       end
-      if v == 255 then
+      if v == CACHE_UNSAFE then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      w = w + v - 1
+      w = w + v - CACHE_WIDTH_BIAS
       i = i + 2
-    elseif b >= 0xE0 and b < 0xF0 then
+    elseif b >= UTF8_3B_MIN and b < UTF8_4B_MIN then
       if i + 2 >= e then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
       local b1, b2 = p[i + 1], p[i + 2]
-      if band(b1, 0xC0) ~= 0x80 or band(b2, 0xC0) ~= 0x80 then
+      if band(b1, UTF8_CONT_MASK) ~= UTF8_CONT_TAG or band(b2, UTF8_CONT_MASK) ~= UTF8_CONT_TAG then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      local cp = bor(lshift(band(b, 0x0F), 12), lshift(band(b1, 0x3F), 6), band(b2, 0x3F))
-      if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) then
+      local cp = bor(lshift(band(b, UTF8_3B_DATA), 12), lshift(band(b1, UTF8_CONT_DATA), 6), band(b2, UTF8_CONT_DATA))
+      if cp < UTF8_3B_CP_MIN or (cp >= UTF16_SURROGATE_MIN and cp <= UTF16_SURROGATE_MAX) then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
       local v = cw[cp]
-      if v == 0 then
+      if v == CACHE_EMPTY then
         v = M.learn(cp, p, i, 3)
       end
-      if v == 255 then
+      if v == CACHE_UNSAFE then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      w = w + v - 1
+      w = w + v - CACHE_WIDTH_BIAS
       i = i + 3
     else
       return M.slow_width_ptr(p, s, e, from_memline)
@@ -222,15 +270,29 @@ function M.prewarm_ptr(p, n)
   local i = 0
   while i < n do
     local b = p[i]
-    if b >= 0xC2 and b < 0xE0 and i + 1 < n and band(p[i + 1], 0xC0) == 0x80 then
-      local cp = bor(lshift(band(b, 0x1F), 6), band(p[i + 1], 0x3F))
-      if cw[cp] == 0 then
+    if b >= UTF8_2B_MIN and b < UTF8_3B_MIN and i + 1 < n and band(p[i + 1], UTF8_CONT_MASK) == UTF8_CONT_TAG then
+      local cp = bor(lshift(band(b, UTF8_2B_DATA), 6), band(p[i + 1], UTF8_CONT_DATA))
+      if cw[cp] == CACHE_EMPTY then
         M.learn(cp, p, i, 2)
       end
       i = i + 2
-    elseif b >= 0xE0 and b < 0xF0 and i + 2 < n and band(p[i + 1], 0xC0) == 0x80 and band(p[i + 2], 0xC0) == 0x80 then
-      local cp = bor(lshift(band(b, 0x0F), 12), lshift(band(p[i + 1], 0x3F), 6), band(p[i + 2], 0x3F))
-      if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) and cw[cp] == 0 then
+    elseif
+      b >= UTF8_3B_MIN
+      and b < UTF8_4B_MIN
+      and i + 2 < n
+      and band(p[i + 1], UTF8_CONT_MASK) == UTF8_CONT_TAG
+      and band(p[i + 2], UTF8_CONT_MASK) == UTF8_CONT_TAG
+    then
+      local cp = bor(
+        lshift(band(b, UTF8_3B_DATA), 12),
+        lshift(band(p[i + 1], UTF8_CONT_DATA), 6),
+        band(p[i + 2], UTF8_CONT_DATA)
+      )
+      if
+        cp >= UTF8_3B_CP_MIN
+        and not (cp >= UTF16_SURROGATE_MIN and cp <= UTF16_SURROGATE_MAX)
+        and cw[cp] == CACHE_EMPTY
+      then
         M.learn(cp, p, i, 3)
       end
       i = i + 3
