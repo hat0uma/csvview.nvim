@@ -1,3 +1,21 @@
+--- Three-tier display-width engine matching Neovim's `strdisplaywidth` / `linetabsize_col`:
+---   - Tier 0 (ASCII fast path): printable ASCII bytes (`0x20..0x7E`) have width = byte length.
+---   - Tier 1 (BMP codepoint cache `cw[65536]`): decodes 2/3-byte UTF-8 in LuaJIT and looks up
+---     codepoints lazily learned from Neovim (`utf_ptr2cells` / `utfc_ptr2len` / `linetabsize_col`).
+---     Values: `0` = uncached, `255` = unsafe/context-sensitive, else `cells + 1`.
+---   - Tier 2 (fallback): calls Neovim's `linetabsize_col` (or `vim.fn.strdisplaywidth`) for tabs,
+---     control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive codepoints.
+---
+--- Why Tier 1 (`cw[65536]`) cannot simply be replaced by Tier 0 + `linetabsize_col`:
+---   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `linetabsize_col` because it is
+---      main-thread-only and reads editor/window state (`curwin`). Without the shared read-only
+---      `cw` table, every row containing any non-ASCII character (e.g. CJK/UTF-8) would be deferred
+---      to `slow_rows` and re-scanned single-threaded on the main thread, eliminating parallelism.
+---   2. Even on the main thread, `linetabsize_col` requires copying each field to a scratch buffer
+---      and crossing the FFI boundary, making CJK-heavy CSVs significantly slower.
+---   3. Learning codepoints lazily from Neovim avoids bundling Unicode width tables while staying
+---      consistent with `'ambiwidth'`, `'isprint'`, and `'emoji'` (reset on option changes).
+
 local bit = require("bit")
 local ffi = require("ffi")
 

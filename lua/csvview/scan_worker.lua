@@ -126,8 +126,10 @@ function M.create_handler(ffi_t)
     last_d, last_q = d, q
   end
 
-  --- Compute Tier-1 BMP UTF-8 display width from the shared width cache `cw`.
-  --- Returns `>= 0` for exact width, or `-1` if the row requires main-thread resolution.
+  --- Compute Tier-1 BMP UTF-8 display width from the shared read-only width cache `cw`.
+  --- Worker threads cannot call Neovim's main-thread-only `linetabsize_col`, so this table
+  --- (pre-warmed by `width.lua`) lets non-ASCII/CJK fields be measured lock-free in parallel.
+  --- Returns `>= 0` for exact width, or `-1` if the row requires main-thread resolution (`slow_rows`).
   ---@param cw ffi.cdata*
   ---@param p ffi.cdata*
   ---@param s integer
