@@ -72,16 +72,7 @@ end
 
 ---@return boolean
 local function init_uv_backend()
-  if not (uv and type(uv.new_sem) == "function") then
-    return false
-  end
-  local ok = pcall(function()
-    local s = assert(uv.new_sem(0))
-    s:post()
-    assert(s:trywait() == true)
-    assert(s:trywait() == false)
-  end)
-  return ok
+  return uv ~= nil and type(uv.new_sem) == "function"
 end
 
 ---@return boolean
@@ -106,20 +97,10 @@ local function init_win32_backend()
     return false
   end
   local win_lib = lib --[[@as CsvView.Semaphore.Win32Kernel32]]
-  local probe_ok = pcall(function()
-    local h = win_lib.CreateSemaphoreA(nil, 0, SEM_MAX_COUNT, nil)
-    if h == nil then
-      error("CreateSemaphoreA failed")
-    end
-    local ok = win_lib.ReleaseSemaphore(h, 1, nil) ~= 0
-      and win_lib.WaitForSingleObject(h, 0) == WAIT_OBJECT_0
-      and win_lib.WaitForSingleObject(h, 0) ~= WAIT_OBJECT_0
-    win_lib.CloseHandle(h)
-    if not ok then
-      error("Win32 semaphore probe failed")
-    end
+  local sym_ok = pcall(function()
+    return win_lib.CreateSemaphoreA, win_lib.ReleaseSemaphore, win_lib.WaitForSingleObject, win_lib.CloseHandle
   end)
-  if not probe_ok then
+  if not sym_ok then
     return false
   end
   k32 = win_lib
@@ -149,15 +130,9 @@ local function init_posix_backend()
   if not cdef_ok then
     return false
   end
-  local probe_ok = pcall(function()
-    local fds = ffi.new("int[2]")
-    if C.pipe(fds) ~= 0 then
-      error("pipe failed")
-    end
-    C.close(fds[0])
-    C.close(fds[1])
+  return pcall(function()
+    return C.pipe, C.read, C.write, C.close, C.poll
   end)
-  return probe_ok
 end
 
 local function init()

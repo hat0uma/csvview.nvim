@@ -38,29 +38,18 @@ local function ensure_buf(len)
   end
 end
 
-local has_linetabsize = false
 local linetabsize_void = ffi.typeof("void *")
-do
-  pcall(ffi.cdef, "int linetabsize_col(int startcol, unsigned char *s);")
-  local ok, w = pcall(function()
-    probe_buf[0], probe_buf[1] = 97, 0
-    return C.linetabsize_col(0, ffi.cast(linetabsize_void, probe_buf))
-  end)
-  has_linetabsize = ok and w == 1
-end
+pcall(ffi.cdef, "int linetabsize_col(int startcol, unsigned char *s);")
+pcall(ffi.cdef, "int utf_ptr2cells(const unsigned char *p);")
+pcall(ffi.cdef, "int utfc_ptr2len(const unsigned char *p);")
 
-local has_utf_cells = false
-do
-  pcall(ffi.cdef, "int utf_ptr2cells(const unsigned char *p);")
-  pcall(ffi.cdef, "int utfc_ptr2len(const unsigned char *p);")
-  local ok, cells, clen = pcall(function()
-    -- U+65E5 ('日'): E6 97 A5
-    probe_buf[0], probe_buf[1], probe_buf[2], probe_buf[3] = 0xE6, 0x97, 0xA5, 0
-    local vp = ffi.cast(linetabsize_void, probe_buf)
-    return C.utf_ptr2cells(vp), C.utfc_ptr2len(vp)
-  end)
-  has_utf_cells = ok and cells == 2 and clen == 3
-end
+local has_linetabsize = pcall(function()
+  return C.linetabsize_col(0, ffi.cast(linetabsize_void, "a"))
+end)
+local has_utf_cells = pcall(function()
+  local vp = ffi.cast(linetabsize_void, "a")
+  return C.utf_ptr2cells(vp), C.utfc_ptr2len(vp)
+end)
 
 M.has_linetabsize = has_linetabsize
 M.has_utf_cells = has_utf_cells
