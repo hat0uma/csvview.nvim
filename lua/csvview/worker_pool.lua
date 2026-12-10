@@ -1,26 +1,14 @@
+local Semaphore = require("csvview.semaphore")
 local ffi = require("ffi")
 
 local C = ffi.C
 local uv = vim.uv
 
-local IS_WIN = ffi.os == "Windows"
-local TWO32 = ffi.new("uint64_t", 4294967296)
-local EINTR = 4
-local POLLIN = 1
-
 ---@class CsvView.WorkerCtrl : ffi.cdata*
----@field sync_go ffi.cdata*|integer
----@field sync_done ffi.cdata*|integer
 ---@field payload_ptr ffi.cdata*|integer
 ---@field stop integer
 ---@field had_error integer
-
----@class CsvView.Win32Kernel32
----@field CreateEventA fun(attrs: ffi.cdata*|nil, manual_reset: integer, initial_state: integer, name: string|nil): ffi.cdata*?
----@field SetEvent fun(h: ffi.cdata*): integer
----@field WaitForSingleObject fun(h: ffi.cdata*, ms: integer): integer
----@field WaitForMultipleObjects fun(count: integer, handles: ffi.cdata*, wait_all: integer, ms: integer): integer
----@field CloseHandle fun(h: ffi.cdata*): integer
+---@field done_hint integer
 
 ---@class CsvView.WorkerSlot<T>
 ---@field id integer 0-based slot index (`0 .. workers - 1`)
@@ -34,6 +22,7 @@ local POLLIN = 1
 ---@field worker_factory fun(ffi: table): fun(job: T) Upvalue-free factory invoked once per worker thread; returns `process(job)`
 ---@field on_slot_init? fun(slot: CsvView.WorkerSlot<T>) Optional hook invoked once per slot before worker threads start
 ---@field on_slot_free? fun(slot: CsvView.WorkerSlot<T>) Optional hook invoked once per slot after worker threads join
+---@field sync_backend? CsvView.Semaphore.Backend Optional semaphore backend override (primarily for tests)
 
 ---@class CsvView.WorkerPool<T>
 ---@field package _nworkers integer
@@ -43,16 +32,11 @@ local POLLIN = 1
 ---@field package _free_ids integer[]
 ---@field package _in_flight integer
 ---@field package _threads uv.luv_thread_t[]
+---@field package _go_sems table<integer, CsvView.Semaphore>
+---@field package _slot_done_sems table<integer, CsvView.Semaphore>
+---@field package _any_done_sem CsvView.Semaphore
 ---@field package _on_slot_free? fun(slot: CsvView.WorkerSlot<T>)
 ---@field package _closed boolean
----@field package _go_handles? table<integer, ffi.cdata*>
----@field package _done_handles? ffi.cdata*
----@field package _go_read_fds? table<integer, integer>
----@field package _go_write_fds? table<integer, integer>
----@field package _done_read_fds? table<integer, integer>
----@field package _done_write_fds? table<integer, integer>
----@field package _pollfds? ffi.cdata*
----@field package _token? ffi.cdata*
 local WorkerPool = {}
 WorkerPool.__index = WorkerPool
 
@@ -60,22 +44,18 @@ local M = {
   available = false,
 }
 
----@type CsvView.Win32Kernel32?
-local k32 = nil
-
 local CTRL_CDEF = [[
   typedef struct {
-    uint64_t sync_go;
-    uint64_t sync_done;
     uint64_t payload_ptr;
     uint8_t stop;
     uint8_t had_error;
+    uint8_t done_hint;
   } CsvViewWorkerCtrl;
 ]]
 
 ---@return boolean
 local function init()
-  if not (uv and type(uv.new_thread) == "function" and type(uv.thread_join) == "function") then
+  if not (Semaphore.available and uv and type(uv.new_thread) == "function" and type(uv.thread_join) == "function") then
     return false
   end
 
@@ -85,69 +65,6 @@ local function init()
   ]] .. CTRL_CDEF)
   if not ok then
     return false
-  end
-
-  if IS_WIN then
-    local win_ok = pcall(
-      ffi.cdef,
-      [[
-      void *CreateEventA(void *attrs, int manual_reset, int initial_state, const char *name);
-      int SetEvent(void *h);
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-      uint32_t WaitForMultipleObjects(uint32_t count, void *const *handles, int wait_all, uint32_t ms);
-      int CloseHandle(void *h);
-    ]]
-    )
-    if not win_ok then
-      return false
-    end
-    local load_ok, lib = pcall(ffi.load, "kernel32")
-    if not load_ok or not lib then
-      return false
-    end
-    local win_lib = lib ---@type CsvView.Win32Kernel32
-    k32 = win_lib
-    local probe_ok = pcall(function()
-      local ev = win_lib.CreateEventA(nil, 0, 0, nil)
-      if ev == nil then
-        error("CreateEventA failed")
-      end
-      win_lib.CloseHandle(ev)
-    end)
-    if not probe_ok then
-      k32 = nil
-      return false
-    end
-  else
-    local posix_ok = pcall(
-      ffi.cdef,
-      [[
-      int pipe(int fds[2]);
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-      int close(int fd);
-      struct csvview_pollfd {
-        int fd;
-        short events;
-        short revents;
-      };
-      int poll(struct csvview_pollfd *fds, unsigned int nfds, int timeout);
-    ]]
-    )
-    if not posix_ok then
-      return false
-    end
-    local probe_ok = pcall(function()
-      local fds = ffi.new("int[2]")
-      if C.pipe(fds) ~= 0 then
-        error("pipe failed")
-      end
-      C.close(fds[0])
-      C.close(fds[1])
-    end)
-    if not probe_ok then
-      return false
-    end
   end
 
   M.available = true
@@ -163,88 +80,46 @@ function M.ptr_to_u64(ptr)
   return ffi.cast("uint64_t", ffi.cast("uintptr_t", ptr))
 end
 
----@param v ffi.cdata*
----@return integer lo
----@return integer hi
-local function u64_split(v)
-  local lo = tonumber(v % TWO32) --[[@as integer]]
-  local hi = tonumber(v / TWO32) --[[@as integer]]
-  return lo, hi
+---@param ptr ffi.cdata*
+---@return string
+local function ptr_to_bytes(ptr)
+  local box = ffi.new("void *[1]")
+  box[0] = ptr
+  return ffi.string(box, ffi.sizeof("void *") --[[@as integer]])
 end
 
----@param fn fun(fd: integer, buf: ffi.cdata*, count: integer): integer
----@param fd integer
----@param buf ffi.cdata*
----@return integer
-local function retry_io(fn, fd, buf)
-  while true do
-    local r = fn(fd, buf, 1)
-    if r >= 0 or ffi.errno() ~= EINTR then
-      return r
-    end
-  end
-end
-
---- OS-isolated worker loop executed inside each `vim.uv.new_thread` LuaJIT VM.
---- Must NOT capture any upvalues.
----@param ctrl_lo integer
----@param ctrl_hi integer
----@param ctrl_cdef string
----@param job_cdef string
+--- OS-independent worker loop executed inside each `vim.uv.new_thread` LuaJIT VM.
+--- Must NOT capture any upvalues. Note: luv silently drops arguments past index 9 (`LUV_THREAD_MAXNUM_ARG = 9`).
+---@param ctrl_bytes string
+---@param combined_cdef string
 ---@param job_ptr_type string
 ---@param factory_bc string
-local function pool_worker_main(ctrl_lo, ctrl_hi, ctrl_cdef, job_cdef, job_ptr_type, factory_bc)
+---@param sem_factory_bc string
+---@param go_handle CsvView.Semaphore.Handle
+---@param slot_done_handle CsvView.Semaphore.Handle
+---@param any_done_handle CsvView.Semaphore.Handle
+local function pool_worker_main(
+  ctrl_bytes,
+  combined_cdef,
+  job_ptr_type,
+  factory_bc,
+  sem_factory_bc,
+  go_handle,
+  slot_done_handle,
+  any_done_handle
+)
   local ffi_t = require("ffi")
-  local C_t = ffi_t.C
-  local is_win = ffi_t.os == "Windows"
+  ffi_t.cdef(combined_cdef)
 
-  ffi_t.cdef(ctrl_cdef .. "\n" .. job_cdef)
-
-  local k32_t = nil ---@type CsvView.Win32Kernel32?
-  local token_buf = nil ---@type ffi.cdata*?
-  if is_win then
-    ffi_t.cdef([[
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-      int SetEvent(void *h);
-    ]])
-    k32_t = ffi_t.load("kernel32") --[[@as CsvView.Win32Kernel32]]
-  else
-    ffi_t.cdef([[
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-    ]])
-    token_buf = ffi_t.new("uint8_t[1]")
-  end
-
-  local two32 = ffi_t.new("uint64_t", 4294967296)
-  local addr = ffi_t.new("uint64_t", ctrl_hi) * two32 + ffi_t.new("uint64_t", ctrl_lo)
-  local ctrl = ffi_t.cast("CsvViewWorkerCtrl *", ffi_t.cast("uintptr_t", addr)) --[[@as CsvView.WorkerCtrl]]
+  local box = ffi_t.new("void *[1]")
+  ffi_t.copy(box, ctrl_bytes, ffi_t.sizeof("void *") --[[@as integer]])
+  local ctrl = ffi_t.cast("CsvViewWorkerCtrl *", box[0]) --[[@as CsvView.WorkerCtrl]]
   local job = ffi_t.cast(job_ptr_type, ffi_t.cast("uintptr_t", ctrl.payload_ptr))
 
-  local go_handle = is_win and ffi_t.cast("void *", ffi_t.cast("uintptr_t", ctrl.sync_go)) or tonumber(ctrl.sync_go)
-  local done_handle = is_win and ffi_t.cast("void *", ffi_t.cast("uintptr_t", ctrl.sync_done))
-    or tonumber(ctrl.sync_done)
-
-  local function wait_go()
-    if is_win and k32_t then
-      k32_t.WaitForSingleObject(go_handle --[[@as ffi.cdata*]], 0xFFFFFFFF)
-    else
-      repeat
-        local r = C_t.read(go_handle, token_buf, 1)
-      until r >= 0 or ffi_t.errno() ~= 4
-    end
-  end
-
-  local function signal_done()
-    if is_win and k32_t then
-      k32_t.SetEvent(done_handle --[[@as ffi.cdata*]])
-    else
-      token_buf[0] = 1
-      repeat
-        local r = C_t.write(done_handle, token_buf, 1)
-      until r >= 0 or ffi_t.errno() ~= 4
-    end
-  end
+  local attach_sem = assert(loadstring(sem_factory_bc))(ffi_t)
+  local go_sem = attach_sem(go_handle)
+  local slot_done_sem = attach_sem(slot_done_handle)
+  local any_done_sem = attach_sem(any_done_handle)
 
   local process_fn = nil
   local init_ok, fn_or_err = pcall(function()
@@ -256,7 +131,7 @@ local function pool_worker_main(ctrl_lo, ctrl_hi, ctrl_cdef, job_cdef, job_ptr_t
   end
 
   while true do
-    wait_go()
+    go_sem:wait()
     if ctrl.stop ~= 0 then
       break
     end
@@ -266,7 +141,10 @@ local function pool_worker_main(ctrl_lo, ctrl_hi, ctrl_cdef, job_cdef, job_ptr_t
       local ok = pcall(process_fn, job)
       ctrl.had_error = ok and 0 or 1
     end
-    signal_done()
+    -- Write hint before releasing slot_done_sem so worker never writes ctrl after main claims the slot.
+    ctrl.done_hint = 1
+    slot_done_sem:post()
+    any_done_sem:post()
   end
 end
 
@@ -303,6 +181,13 @@ function M.new(opts)
   local job_type = opts.job_type
   local job_ptr_type = job_type .. " *"
 
+  local sync_backend = opts.sync_backend or Semaphore.backend
+  local sem_factory_bc = Semaphore.worker_factory_bc(sync_backend)
+  if not sem_factory_bc then
+    return nil
+  end
+  local sem_opts = { backend = sync_backend }
+
   pcall(ffi.cdef, job_cdef)
   local size_ok, job_size = pcall(ffi.sizeof, job_type)
   if not size_ok or not job_size or job_size <= 0 then
@@ -311,6 +196,11 @@ function M.new(opts)
 
   local dump_ok, factory_bc = pcall(string.dump, opts.worker_factory)
   if not dump_ok or type(factory_bc) ~= "string" then
+    return nil
+  end
+
+  local any_done_sem = Semaphore.new(0, sem_opts)
+  if not any_done_sem then
     return nil
   end
 
@@ -325,10 +215,11 @@ function M.new(opts)
     if payloads_raw ~= nil then
       C.free(payloads_raw)
     end
+    any_done_sem:close()
     return nil
   end
 
-  local ctrls = ffi.cast("CsvViewWorkerCtrl *", ctrls_raw) ---@type CsvView.WorkerCtrl[]
+  local ctrls = ffi.cast("CsvViewWorkerCtrl *", ctrls_raw) --[[@as CsvView.WorkerCtrl[] ]]
   local payloads = ffi.cast(job_ptr_type, payloads_raw)
   ffi.fill(ctrls, ctrls_bytes, 0)
   ffi.fill(payloads, payloads_bytes, 0)
@@ -342,60 +233,32 @@ function M.new(opts)
     _free_ids = {},
     _in_flight = 0,
     _threads = {},
+    _go_sems = {},
+    _slot_done_sems = {},
+    _any_done_sem = any_done_sem,
     _on_slot_free = opts.on_slot_free,
     _closed = false,
-    _go_handles = IS_WIN and {} or nil,
-    _done_handles = IS_WIN and ffi.new("void *[?]", nworkers) or nil,
-    _go_read_fds = not IS_WIN and {} or nil,
-    _go_write_fds = not IS_WIN and {} or nil,
-    _done_read_fds = not IS_WIN and {} or nil,
-    _done_write_fds = not IS_WIN and {} or nil,
-    _pollfds = not IS_WIN and ffi.new("struct csvview_pollfd[?]", nworkers) or nil,
-    _token = not IS_WIN and ffi.new("uint8_t[1]") or nil,
   }, WorkerPool)
 
+  local combined_cdef = CTRL_CDEF .. "\n" .. job_cdef
+  local any_done_handle = any_done_sem:export()
   local created = 0
   local on_slot_init = opts.on_slot_init
   local init_ok = pcall(function()
     for w = 0, nworkers - 1 do
-      if IS_WIN then
-        local win_k32 = assert(k32)
-        local go_ev = win_k32.CreateEventA(nil, 0, 0, nil)
-        local done_ev = win_k32.CreateEventA(nil, 0, 0, nil)
-        if go_ev == nil or done_ev == nil then
-          if go_ev ~= nil then
-            win_k32.CloseHandle(go_ev)
-          end
-          if done_ev ~= nil then
-            win_k32.CloseHandle(done_ev)
-          end
-          error("CreateEventA failed")
+      local go_sem = Semaphore.new(0, sem_opts)
+      local slot_done_sem = Semaphore.new(0, sem_opts)
+      if not go_sem or not slot_done_sem then
+        if go_sem then
+          go_sem:close()
         end
-        self._go_handles[w] = go_ev
-        self._done_handles[w] = done_ev
-        ctrls[w].sync_go = M.ptr_to_u64(go_ev)
-        ctrls[w].sync_done = M.ptr_to_u64(done_ev)
-      else
-        local go_fds = ffi.new("int[2]")
-        local done_fds = ffi.new("int[2]")
-        if C.pipe(go_fds) ~= 0 then
-          error("pipe failed")
+        if slot_done_sem then
+          slot_done_sem:close()
         end
-        if C.pipe(done_fds) ~= 0 then
-          C.close(go_fds[0])
-          C.close(go_fds[1])
-          error("pipe failed")
-        end
-        self._go_read_fds[w] = go_fds[0]
-        self._go_write_fds[w] = go_fds[1]
-        self._done_read_fds[w] = done_fds[0]
-        self._done_write_fds[w] = done_fds[1]
-        self._pollfds[w].fd = done_fds[0]
-        self._pollfds[w].events = POLLIN
-        self._pollfds[w].revents = 0
-        ctrls[w].sync_go = go_fds[0]
-        ctrls[w].sync_done = done_fds[1]
+        error("semaphore creation failed")
       end
+      self._go_sems[w] = go_sem
+      self._slot_done_sems[w] = slot_done_sem
 
       local slot = {
         id = w,
@@ -407,13 +270,23 @@ function M.new(opts)
       ctrls[w].payload_ptr = M.ptr_to_u64(payloads + w)
       ctrls[w].stop = 0
       ctrls[w].had_error = 0
+      ctrls[w].done_hint = 0
 
       if on_slot_init then
         on_slot_init(slot)
       end
 
-      local lo, hi = u64_split(M.ptr_to_u64(ctrls + w))
-      self._threads[w + 1] = uv.new_thread(pool_worker_main, lo, hi, CTRL_CDEF, job_cdef, job_ptr_type, factory_bc)
+      self._threads[w + 1] = uv.new_thread(
+        pool_worker_main,
+        ptr_to_bytes(ctrls + w),
+        combined_cdef,
+        job_ptr_type,
+        factory_bc,
+        sem_factory_bc,
+        go_sem:export(),
+        slot_done_sem:export(),
+        any_done_handle
+      )
       created = w + 1
     end
   end)
@@ -462,51 +335,43 @@ end
 ---@param slot CsvView.WorkerSlot<T>
 function WorkerPool:submit(slot)
   local w = slot.id
-  self._ctrls[w].had_error = 0
+  local ctrl = self._ctrls[w]
+  ctrl.had_error = 0
+  ctrl.done_hint = 0
   self._in_flight = self._in_flight + 1
-  if IS_WIN then
-    local win_k32 = k32 --[[@as CsvView.Win32Kernel32]]
-    win_k32.SetEvent(self._go_handles[w])
-  else
-    local tok = self._token --[[@as ffi.cdata*]]
-    tok[0] = 1
-    retry_io(C.write, self._go_write_fds[w], tok)
-  end
+  self._go_sems[w]:post()
 end
 
---- Block until any in-flight worker completes its job and return its slot (or `nil` on OS wait failure).
+--- Block until any in-flight worker completes its job and return its slot (or `nil` if none are in flight).
 ---@generic T
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
 function WorkerPool:wait_any()
+  if self._in_flight <= 0 then
+    return nil
+  end
+  self._any_done_sem:wait()
+
+  local n = self._nworkers
+  local ctrls = self._ctrls
+  local slot_done_sems = self._slot_done_sems
   local w = -1
-  if IS_WIN then
-    local win_k32 = k32 --[[@as CsvView.Win32Kernel32]]
-    local res = win_k32.WaitForMultipleObjects(self._nworkers, self._done_handles --[[@as ffi.cdata*]], 0, 0xFFFFFFFF)
-    if res < self._nworkers then
-      w = res
+
+  -- Fast pass: check hinted slots first so we acquire in a single trywait in the common case.
+  for i = 0, n - 1 do
+    if ctrls[i].done_hint ~= 0 and slot_done_sems[i]:trywait() then
+      ctrls[i].done_hint = 0
+      w = i
+      break
     end
-  else
-    local n = self._nworkers
-    local pfds = self._pollfds --[[@as ffi.cdata*]]
-    local tok = self._token --[[@as ffi.cdata*]]
-    while true do
-      for i = 0, n - 1 do
-        pfds[i].revents = 0
-      end
-      local r = C.poll(pfds, n, -1)
-      if r > 0 then
-        for i = 0, n - 1 do
-          if pfds[i].revents ~= 0 then
-            retry_io(C.read, self._done_read_fds[i], tok)
-            w = i
-            break
-          end
-        end
-        if w >= 0 then
-          break
-        end
-      elseif r < 0 and ffi.errno() ~= EINTR then
+  end
+
+  -- Fallback pass: handles weak-memory reordering where done_hint is not yet visible.
+  if w < 0 then
+    for i = 0, n - 1 do
+      if slot_done_sems[i]:trywait() then
+        ctrls[i].done_hint = 0
+        w = i
         break
       end
     end
@@ -517,7 +382,7 @@ function WorkerPool:wait_any()
   end
   self._in_flight = self._in_flight - 1
   local slot = self._slots[w]
-  slot.ok = self._ctrls[w].had_error == 0
+  slot.ok = ctrls[w].had_error == 0
   return slot
 end
 
@@ -530,7 +395,7 @@ function WorkerPool:release(slot)
   free[#free + 1] = slot.id
 end
 
---- Stop all worker threads, join them, invoke `on_slot_free`, and release OS and C memory resources.
+--- Stop all worker threads, join them, invoke `on_slot_free`, and release semaphore and C memory resources.
 --- Safe to call multiple times.
 function WorkerPool:shutdown()
   if self._closed then
@@ -540,16 +405,11 @@ function WorkerPool:shutdown()
   active_pools[self] = nil
 
   local n = self._nworkers
-  local token = not IS_WIN and ffi.new("uint8_t[1]", 1) or nil
-
   for w = 0, n - 1 do
     self._ctrls[w].stop = 1
-    if IS_WIN then
-      if k32 and self._go_handles[w] ~= nil then
-        k32.SetEvent(self._go_handles[w])
-      end
-    elseif token and self._go_write_fds[w] ~= nil then
-      retry_io(C.write, self._go_write_fds[w], token)
+    local go_sem = self._go_sems[w]
+    if go_sem then
+      go_sem:post()
     end
   end
 
@@ -564,30 +424,16 @@ function WorkerPool:shutdown()
     if on_slot_free and self._slots[w] then
       pcall(on_slot_free, self._slots[w])
     end
-    if IS_WIN then
-      if k32 then
-        if self._go_handles[w] ~= nil then
-          k32.CloseHandle(self._go_handles[w])
-        end
-        if self._done_handles[w] ~= nil then
-          k32.CloseHandle(self._done_handles[w])
-        end
-      end
-    else
-      if self._go_read_fds[w] ~= nil then
-        C.close(self._go_read_fds[w])
-      end
-      if self._go_write_fds[w] ~= nil then
-        C.close(self._go_write_fds[w])
-      end
-      if self._done_read_fds[w] ~= nil then
-        C.close(self._done_read_fds[w])
-      end
-      if self._done_write_fds[w] ~= nil then
-        C.close(self._done_write_fds[w])
-      end
-    end
   end
+
+  -- Close semaphores for all slots (including a partially initialized slot if M.new aborted mid-loop).
+  for _, s in pairs(self._go_sems) do
+    s:close()
+  end
+  for _, s in pairs(self._slot_done_sems) do
+    s:close()
+  end
+  self._any_done_sem:close()
 
   C.free(self._payloads)
   C.free(self._ctrls)

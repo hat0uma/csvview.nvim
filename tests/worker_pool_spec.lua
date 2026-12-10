@@ -1,3 +1,4 @@
+local Semaphore = require("csvview.semaphore")
 local WorkerPool = require("csvview.worker_pool")
 
 describe("worker pool", function()
@@ -22,67 +23,72 @@ describe("worker pool", function()
     end
   end
 
-  it("dispatches jobs in parallel across multiple workers and collects all results", function()
-    local inited = 0
-    local freed = 0
-    local pool = assert(WorkerPool.new({
-      workers = 4,
-      job_cdef = TEST_JOB_CDEF,
-      job_type = "CsvViewTestPoolJob",
-      worker_factory = test_factory,
-      on_slot_init = function()
-        inited = inited + 1
-      end,
-      on_slot_free = function()
-        freed = freed + 1
-      end,
-    }))
+  for _, backend in ipairs({ "uv", "win32", "posix" }) do
+    if Semaphore.has_backend(backend) then
+      it("dispatches jobs in parallel across multiple workers (" .. backend .. " backend)", function()
+        local inited = 0
+        local freed = 0
+        local pool = assert(WorkerPool.new({
+          workers = 4,
+          job_cdef = TEST_JOB_CDEF,
+          job_type = "CsvViewTestPoolJob",
+          worker_factory = test_factory,
+          sync_backend = backend,
+          on_slot_init = function()
+            inited = inited + 1
+          end,
+          on_slot_free = function()
+            freed = freed + 1
+          end,
+        }))
 
-    assert.equals(4, pool:worker_count())
-    assert.equals(4, inited)
+        assert.equals(4, pool:worker_count())
+        assert.equals(4, inited)
 
-    local results = {}
-    local next_val = 1
-    local total = 32
+        local results = {}
+        local next_val = 1
+        local total = 32
 
-    while next_val <= total do
-      local slot = pool:acquire()
-      if not slot then
-        break
-      end
-      slot.job.input = next_val
-      slot.job.fail = 0
-      pool:submit(slot)
-      next_val = next_val + 1
+        while next_val <= total do
+          local slot = pool:acquire()
+          if not slot then
+            break
+          end
+          slot.job.input = next_val
+          slot.job.fail = 0
+          pool:submit(slot)
+          next_val = next_val + 1
+        end
+
+        assert.equals(4, pool:in_flight())
+        assert.is_nil(pool:acquire())
+
+        while pool:in_flight() > 0 do
+          local completed = assert(pool:wait_any())
+          assert.is_true(completed.ok)
+          results[completed.job.input] = completed.job.output
+          if next_val <= total then
+            completed.job.input = next_val
+            completed.job.fail = 0
+            pool:submit(completed)
+            next_val = next_val + 1
+          else
+            pool:release(completed)
+          end
+        end
+
+        for i = 1, total do
+          assert.equals(i * i + 1, results[i])
+        end
+
+        pool:shutdown()
+        assert.equals(4, freed)
+        -- Shutdown must be idempotent
+        pool:shutdown()
+        assert.equals(4, freed)
+      end)
     end
-
-    assert.equals(4, pool:in_flight())
-    assert.is_nil(pool:acquire())
-
-    while pool:in_flight() > 0 do
-      local completed = assert(pool:wait_any())
-      assert.is_true(completed.ok)
-      results[completed.job.input] = completed.job.output
-      if next_val <= total then
-        completed.job.input = next_val
-        completed.job.fail = 0
-        pool:submit(completed)
-        next_val = next_val + 1
-      else
-        pool:release(completed)
-      end
-    end
-
-    for i = 1, total do
-      assert.equals(i * i + 1, results[i])
-    end
-
-    pool:shutdown()
-    assert.equals(4, freed)
-    -- Shutdown must be idempotent
-    pool:shutdown()
-    assert.equals(4, freed)
-  end)
+  end
 
   it("supports single-worker mode and surfaces worker errors cleanly", function()
     local pool = assert(WorkerPool.new({
