@@ -450,4 +450,184 @@ describe("differential scanner verification", function()
       parser = { delimiter = ",", quote_char = '"', max_lookahead = 6 },
     }, "cross-block max_lookahead truncation")
   end)
+
+  it("matches reference parser on a multiline record spanning 3+ blocks", function()
+    local lines = { "c1,c2,c3" }
+    for i = 2, 4500 do
+      lines[i] = string.format("r%d,v%d,%d", i, i, i)
+    end
+    -- Open in block 1 (line 1020), span completely across blocks 2 and 3, close in block 4 (line 3200).
+    lines[1020] = 'start,"long_multiline'
+    for i = 1021, 3199 do
+      if i % 100 == 0 then
+        lines[i] = "# looks like comment inside multiline " .. i
+      elseif i % 50 == 0 then
+        lines[i] = ""
+      else
+        lines[i] = string.format("body_%d,with,commas,日本語%d", i, i)
+      end
+    end
+    lines[3200] = 'end_multiline",tail_col'
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, max_lookahead = 2500 },
+    }, "3+ block spanning multiline")
+  end)
+
+  it("matches reference parser under consecutive Oracle mis-speculations across many blocks", function()
+    -- 10 blocks (10,240 lines): keep a multiline quote open across nearly every block boundary
+    -- with continuation lines that resemble normal 3-column CSV rows so Oracle mis-speculates.
+    local lines = { "a,b,c" }
+    for i = 2, 10240 do
+      lines[i] = string.format("x%d,y%d,z%d", i, i, i)
+    end
+    for blk = 1, 9 do
+      local seam = blk * 1024
+      lines[seam - 1] = 'before,"open_across_seam_' .. blk
+      -- Continuation lines right after the block boundary look like clean 3-column rows.
+      for off = 0, 12 do
+        lines[seam + off] = string.format("fake_col1_%d,fake_col2_%d,fake_col3_%d", blk, off, off)
+      end
+      lines[seam + 13] = "close_after_seam_" .. blk .. '",after'
+    end
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', max_lookahead = 30 },
+    }, "consecutive Oracle mis-speculations")
+  end)
+
+  it("matches reference parser when force_repair (embedded NUL) mixes with cross-block multiline", function()
+    local lines = { "a,b,c" }
+    for i = 2, 3500 do
+      lines[i] = string.format("row%d,val%d,%d", i, i, i)
+    end
+    -- Block 1 -> Block 2 multiline seam
+    lines[1023] = 'p,"seam_1_2_open'
+    lines[1024] = "seam_1_2_mid,with,commas"
+    -- Embedded NUL inside block 2 forces `force_repair[1] = true` on the public API path
+    lines[1500] = "has\0nul,mid,end"
+    lines[1026] = 'seam_1_2_close",q'
+    -- Multiline seam starting in the force_repair block 2 and closing in block 3
+    lines[2047] = 'u,"seam_2_3_open'
+    lines[2048] = "seam_2_3_mid"
+    lines[2050] = 'seam_2_3_close",v'
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', max_lookahead = 20 },
+    }, "force_repair mixed with multiline")
+  end)
+
+  it("matches reference parser when an unclosed quote crosses a block boundary to EOF", function()
+    local lines = { "a,b,c" }
+    for i = 2, 2100 do
+      lines[i] = string.format("r%d,v%d,%d", i, i, i)
+    end
+    lines[2045] = 'open_to_eof,"unterminated'
+    for i = 2046, 2100 do
+      lines[i] = "eof_cont_" .. i .. ",extra"
+    end
+    verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', max_lookahead = 200 },
+    }, "unclosed quote crossing block to EOF")
+  end)
+
+  it("matches reference parser across parallel slice boundaries with cross-slice multiline records", function()
+    local Store = require("csvview.store")
+    local saved_slice = Metrics._parallel_slice_lines
+    Metrics._parallel_slice_lines = Store.CAP * 2 -- 2048 lines per slice -> 3 slices for 5000 lines
+    local ok, err = pcall(function()
+      local lines = { "c1,c2,c3" }
+      for i = 2, 5000 do
+        lines[i] = string.format("r%d,日本語%d,%d", i, i, i)
+      end
+      -- Cross slice 1 -> slice 2 boundary (2048 -> 2049)
+      lines[2047] = 's1,"cross_slice_1_2'
+      lines[2048] = "slice_1_last_line"
+      lines[2049] = "slice_2_first_line,with,comma"
+      lines[2050] = 'close_slice_1_2",ok'
+      -- Cross slice 2 -> slice 3 boundary (4096 -> 4097)
+      lines[4096] = 's2,"cross_slice_2_3'
+      lines[4097] = 'close_slice_2_3",ok'
+      verify_all_engines(lines, {
+        parser = { delimiter = ",", quote_char = '"', max_lookahead = 20 },
+      }, "cross-slice multiline boundaries")
+    end)
+    Metrics._parallel_slice_lines = saved_slice
+    assert(ok, err)
+  end)
+
+  it("matches reference parser on multi-block seeded random fuzz inputs across multiple seeds", function()
+    local tokens = {
+      "abc",
+      "12345",
+      "-4.5e+2",
+      "",
+      '"a,b"',
+      '"x""y"',
+      '"open',
+      'close"',
+      "日本語",
+      "a\tb",
+      "e\204\129",
+      "DEL\127",
+      "#cmt",
+    }
+    for _, init_seed in ipairs({ 104729, 551783, 991231 }) do
+      local seed = init_seed
+      local function rand(n)
+        seed = (seed * 48271) % 2147483647
+        return (seed % n) + 1
+      end
+      local lines = {}
+      for i = 1, 3500 do
+        local cols = rand(7) - 1
+        if cols == 0 then
+          lines[i] = ""
+        else
+          local row = {}
+          for c = 1, cols do
+            row[c] = tokens[rand(#tokens)]
+          end
+          lines[i] = table.concat(row, ",")
+        end
+      end
+      verify_all_engines(lines, {
+        parser = { delimiter = ",", quote_char = '"', comments = { "#" }, comment_lines = 2, max_lookahead = 12 },
+      }, "multi-block 3500-line fuzz seed=" .. init_seed)
+    end
+  end)
+
+  it("invalidates segment cache and recomputes active view on ambiwidth OptionSet", function()
+    local csvview = require("csvview")
+    local views = require("csvview.view")
+    vim.o.fillchars = ""
+    vim.o.listchars = ""
+    vim.o.ambiwidth = "single"
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      "sym,val",
+      "ΩΩΩ,123",
+    })
+    api.nvim_win_set_buf(0, buf)
+    local opts = config.get({
+      parser = { delimiter = ",", quote_char = '"' },
+      view = { header_lnum = false },
+    })
+    csvview.enable(buf, opts)
+    assert(vim.wait(2000, function()
+      return csvview.is_enabled(buf)
+    end))
+    local view = assert(views.get(buf))
+    local _, _, w_single = view.metrics:field_bounds(2, 1)
+    assert.equals(3, w_single)
+    assert.equals(3, view.metrics:column_width(1))
+
+    -- Changing ambiwidth without OptionSet must still invalidate the segment cache on demand.
+    vim.o.ambiwidth = "double"
+    local _, _, w_double = view.metrics:field_bounds(2, 1)
+    assert.equals(6, w_double)
+
+    -- Firing OptionSet (normal interactive Neovim behavior after VimEnter) recomputes Store column widths.
+    api.nvim_exec_autocmds("OptionSet", { pattern = "ambiwidth" })
+    view.metrics:flush()
+    assert.equals(6, view.metrics:column_width(1))
+
+    csvview.disable(buf)
+  end)
 end)

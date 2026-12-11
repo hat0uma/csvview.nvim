@@ -8,7 +8,6 @@ local uv = vim.uv
 ---@field payload_ptr ffi.cdata*|integer
 ---@field stop integer
 ---@field had_error integer
----@field done_hint integer
 
 ---@class CsvView.WorkerSlot<T>
 ---@field id integer 0-based slot index (`0 .. workers - 1`)
@@ -50,7 +49,6 @@ local CTRL_CDEF = [[
     uint64_t payload_ptr;
     uint8_t stop;
     uint8_t had_error;
-    uint8_t done_hint;
   } CsvViewWorkerCtrl;
 ]]
 
@@ -147,8 +145,6 @@ local function pool_worker_main(
       local ok = pcall(process_fn, job)
       ctrl.had_error = ok and 0 or 1
     end
-    -- Write hint before releasing slot_done_sem so worker never writes ctrl after main claims the slot.
-    ctrl.done_hint = 1
     slot_done_sem:post()
     any_done_sem:post()
   end
@@ -277,7 +273,6 @@ function M.new(opts)
       ctrls[slot_id].payload_ptr = M.ptr_to_u64(payloads + slot_id)
       ctrls[slot_id].stop = 0
       ctrls[slot_id].had_error = 0
-      ctrls[slot_id].done_hint = 0
 
       if on_slot_init then
         on_slot_init(slot)
@@ -345,7 +340,6 @@ function WorkerPool:submit(slot)
   local slot_id = slot.id
   local ctrl = self._ctrls[slot_id]
   ctrl.had_error = 0
-  ctrl.done_hint = 0
   self._in_flight = self._in_flight + 1
   self._go_sems[slot_id]:post()
 end
@@ -361,27 +355,13 @@ function WorkerPool:wait_any()
   self._any_done_sem:wait()
 
   local num_workers = self._nworkers
-  local ctrls = self._ctrls
   local slot_done_sems = self._slot_done_sems
   local ready_slot = -1
 
-  -- Fast pass: check hinted slots first so we acquire in a single trywait in the common case.
   for slot_id = 0, num_workers - 1 do
-    if ctrls[slot_id].done_hint ~= 0 and slot_done_sems[slot_id]:trywait() then
-      ctrls[slot_id].done_hint = 0
+    if slot_done_sems[slot_id]:trywait() then
       ready_slot = slot_id
       break
-    end
-  end
-
-  -- Fallback pass: handles weak-memory reordering where done_hint is not yet visible.
-  if ready_slot < 0 then
-    for slot_id = 0, num_workers - 1 do
-      if slot_done_sems[slot_id]:trywait() then
-        ctrls[slot_id].done_hint = 0
-        ready_slot = slot_id
-        break
-      end
     end
   end
 
@@ -390,7 +370,7 @@ function WorkerPool:wait_any()
   end
   self._in_flight = self._in_flight - 1
   local slot = self._slots[ready_slot]
-  slot.ok = ctrls[ready_slot].had_error == 0
+  slot.ok = self._ctrls[ready_slot].had_error == 0
   return slot
 end
 

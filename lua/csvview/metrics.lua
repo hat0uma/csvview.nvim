@@ -37,7 +37,9 @@ local function find_max_row(metrics, col, width)
 end
 
 ---@class CsvView.Metrics
-local Metrics = {}
+local Metrics = {
+  _parallel_slice_lines = PARALLEL_SLICE_LINES,
+}
 Metrics.__index = Metrics
 
 function Metrics:new(bufnr, opts, parser)
@@ -58,6 +60,7 @@ function Metrics:new(bufnr, opts, parser)
     _seg_gen = 0,
     _seg_lnum = nil,
     _seg_cache_gen = -1,
+    _seg_width_gen = -1,
     _seg_buf = nil,
     _seg_nf = 0,
   }, self)
@@ -293,7 +296,7 @@ function Metrics:step(units, budget_ns)
       if (q.s - 1) % Store.CAP == 0 then
         local is_tail = q.s + avail - 1 == total_lines
         if avail >= parallel_scan.min_lines or (q.orig_s and (is_tail or avail >= Store.CAP)) then
-          local slice_rows = math.min(avail, PARALLEL_SLICE_LINES)
+          local slice_rows = math.min(avail, self._parallel_slice_lines)
           if q.s + slice_rows - 1 < total_lines then
             slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
           end
@@ -530,10 +533,11 @@ end
 ---@return ffi.cdata* segs
 ---@return integer nf
 function Metrics:_segments(lnum)
-  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen then
+  width_mod.sync_options()
+  local width_gen = width_mod.generation()
+  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
     return self._seg_buf, self._seg_nf
   end
-  width_mod.sync_options()
   local kind = self._store:line(lnum)
   if not kind then
     return self._scanner._segs, 0
@@ -542,6 +546,7 @@ function Metrics:_segments(lnum)
   local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
   self._seg_lnum = lnum
   self._seg_cache_gen = self._seg_gen
+  self._seg_width_gen = width_gen
   self._seg_buf = segs
   self._seg_nf = nf
   return segs, nf
@@ -554,12 +559,14 @@ end
 ---@return ffi.cdata* segs
 ---@return integer nf
 function Metrics:_segments_fast(lnum, kind, bptr)
-  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen then
+  local width_gen = width_mod.generation()
+  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
     return self._seg_buf, self._seg_nf
   end
   local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
   self._seg_lnum = lnum
   self._seg_cache_gen = self._seg_gen
+  self._seg_width_gen = width_gen
   self._seg_buf = segs
   self._seg_nf = nf
   return segs, nf

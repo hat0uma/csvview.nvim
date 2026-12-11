@@ -11,6 +11,7 @@ local CsvViewParser = require("csvview.parser")
 local config = require("csvview.config")
 local keymap = require("csvview.keymap")
 local util = require("csvview.util")
+local width_mod = require("csvview.width")
 
 M._setup_done = false
 local pending_attach = {}
@@ -398,6 +399,33 @@ function M.setup(opts)
           view:clear()
           sticky_header.redraw()
           sticky_columns.redraw()
+        end
+      end,
+    },
+    {
+      event = "OptionSet",
+      pattern = { "ambiwidth", "isprint", "emoji" },
+      callback = function()
+        width_mod.reset()
+        for _, bufnr in ipairs(vim.tbl_keys(views._views)) do
+          local view = views.get(bufnr)
+          if view then
+            view:clear()
+            view:lock()
+            view.metrics:compute_buffer(function(err)
+              if views.get(bufnr) ~= view or err == "cancelled" then
+                return
+              elseif err then
+                vim.notify("csvview: failed to recompute metrics: " .. err, vim.log.levels.ERROR)
+                M.disable(bufnr)
+                return
+              end
+              view:unlock()
+              vim.b[bufnr].csvview_refresh_requested = true
+              sticky_header.redraw()
+              sticky_columns.redraw()
+            end)
+          end
         end
       end,
     },

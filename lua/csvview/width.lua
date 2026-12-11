@@ -57,6 +57,7 @@ M.table = width_cache
 local last_ambiwidth = nil
 local last_isprint = nil
 local last_emoji = nil
+local options_gen = 0
 
 --- Check whether a BMP codepoint can safely be cached as a fixed standalone cell width.
 --- Note: combining marks, Variation Selectors (U+FE00..FE0F), and BOM (U+FEFF) are already
@@ -93,17 +94,25 @@ local function is_cacheable_bmp(codepoint)
   return true
 end
 
+--- Monotonic counter incremented whenever the width cache is invalidated.
+---@return integer
+function M.generation()
+  return options_gen
+end
+
 --- Reset the BMP codepoint width cache (e.g. at buffer parse start or option change).
 function M.reset()
   ffi.fill(width_cache, BMP_SIZE, CACHE_EMPTY)
   last_ambiwidth = vim.o.ambiwidth
   last_isprint = vim.o.isprint
   last_emoji = vim.o.emoji
+  options_gen = options_gen + 1
 end
 
 --- Reset only if relevant Neovim display-width options changed.
 --- Dynamic `setcellwidths()` changes are not polled here to avoid per-render allocation;
 --- they take effect on the next `M.reset()` (e.g. buffer re-parse).
+---@return boolean changed
 function M.sync_options()
   local ambiwidth, isprint, emoji = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
   if ambiwidth ~= last_ambiwidth or isprint ~= last_isprint or emoji ~= last_emoji then
@@ -111,12 +120,15 @@ function M.sync_options()
     last_ambiwidth = ambiwidth
     last_isprint = isprint
     last_emoji = emoji
+    options_gen = options_gen + 1
+    return true
   end
+  return false
 end
 
 --- Learn a BMP codepoint's display width safely via `vim.api.nvim_strwidth`.
---- Sandwiches the codepoint between neutral ASCII bytes (`"a" .. ch .. "a"`) to reject
---- combining marks that attach to a preceding or following character.
+--- Probes `"a" .. ch .. "a"` and `ch .. ch` to reject combining marks, grapheme prepend
+--- characters (e.g. U+0600..U+0605), and any other codepoints whose width is not additive.
 ---@param codepoint integer BMP codepoint in `[0x80, 0xFFFF]`
 ---@param bytes ffi.cdata* const uint8_t*
 ---@param offset integer byte index in `bytes`
@@ -127,7 +139,12 @@ function M.learn(codepoint, bytes, offset, byte_len)
   if is_cacheable_bmp(codepoint) then
     local ch = ffi.string(bytes + offset, byte_len)
     local cells = nvim_strwidth(ch)
-    if cells > 0 and cells <= MAX_SAFE_CELLS and nvim_strwidth("a" .. ch .. "a") == cells + 2 then
+    if
+      cells > 0
+      and cells <= MAX_SAFE_CELLS
+      and nvim_strwidth("a" .. ch .. "a") == cells + 2
+      and nvim_strwidth(ch .. ch) == cells * 2
+    then
       encoded = cells + CACHE_WIDTH_BIAS
     end
   end
