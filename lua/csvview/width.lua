@@ -1,39 +1,40 @@
---- Three-tier display-width engine matching Neovim's `strdisplaywidth` / `linetabsize_col`:
+--- Three-tier display-width engine matching Neovim's `strdisplaywidth` / `nvim_strwidth`:
 ---   - Tier 0 (ASCII fast path): printable ASCII bytes (`0x20..0x7E`) have width = byte length.
 ---   - Tier 1 (BMP codepoint cache `cw[0x10000]`): decodes 2/3-byte UTF-8 in LuaJIT and looks up
----     codepoints lazily learned from Neovim (`utf_ptr2cells` / `utfc_ptr2len` / `linetabsize_col`).
+---     codepoints lazily learned via `vim.api.nvim_strwidth`.
 ---     Values: `CACHE_EMPTY` = uncached, `CACHE_UNSAFE` = context-sensitive, else `cells + CACHE_WIDTH_BIAS`.
----   - Tier 2 (fallback): calls Neovim's `linetabsize_col` (or `vim.fn.strdisplaywidth`) for tabs,
----     control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive codepoints.
+---   - Tier 2 (fallback): calls `vim.api.nvim_strwidth` (or `vim.fn.strdisplaywidth` when the field
+---     contains `\t`) for tabs, control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive chars.
 ---
---- Why Tier 1 (`cw[0x10000]`) cannot simply be replaced by Tier 0 + `linetabsize_col`:
----   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `linetabsize_col` because it is
----      main-thread-only and reads editor/window state (`curwin`). Without the shared read-only
----      `cw` table, every row containing any non-ASCII character (e.g. CJK/UTF-8) would be deferred
----      to `slow_rows` and re-scanned single-threaded on the main thread, eliminating parallelism.
----   2. Even on the main thread, `linetabsize_col` requires copying each field to a scratch buffer
----      and crossing the FFI boundary, making CJK-heavy CSVs significantly slower.
----   3. Learning codepoints lazily from Neovim avoids bundling Unicode width tables while staying
----      consistent with `'ambiwidth'`, `'isprint'`, and `'emoji'` (reset on option changes).
+--- Why Tier 1 (`cw[0x10000]`) cannot simply be replaced by Tier 0 + Tier 2:
+---   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `vim.api.nvim_strwidth` or
+---      `vim.fn.strdisplaywidth` because those APIs only exist on the main thread. Without the
+---      shared read-only `cw` table, every row containing any non-ASCII character (e.g. CJK/UTF-8)
+---      would be deferred to `slow_rows` and re-scanned single-threaded on the main thread.
+---   2. Even on the main thread, calling `nvim_strwidth` per field allocates a Lua string and
+---      crosses the C API boundary, making CJK-heavy CSVs significantly slower.
+---   3. Learning codepoints lazily from Neovim avoids bundling Unicode width tables and keeps
+---      zero startup cost while staying exact across `'ambiwidth'`, `'isprint'`, `'emoji'`, and `setcellwidths()`.
 
 local bit = require("bit")
 local ffi = require("ffi")
 
 local band, bor, lshift = bit.band, bit.bor, bit.lshift
-local C = ffi.C
+local nvim_strwidth = vim.api.nvim_strwidth
+local strdisplaywidth = vim.fn.strdisplaywidth
 
--- BMP cache layout (`uint8_t[0x10000]`, indexed by Unicode codepoint U+0000..U+FFFF).
+-- BMP (Basic Multilingual Plane: U+0000..U+FFFF) cache layout (`uint8_t[0x10000]`).
 local BMP_SIZE = 0x10000
 local CACHE_EMPTY = 0 -- not yet probed via Neovim
-local CACHE_UNSAFE = 255 -- must always fall back to Tier 2 (`linetabsize_col`)
+local CACHE_UNSAFE = 255 -- must always fall back to Tier 2
 local CACHE_WIDTH_BIAS = 1 -- stored value = `cells + 1` so valid widths never collide with `CACHE_EMPTY`
 local MAX_SAFE_CELLS = 4 -- reject abnormally wide control/escape expansions from caching
 
 -- ASCII & memline byte constants.
+local ASCII_TAB = 0x09 -- '\t' (requires column-relative tab-stop expansion via `strdisplaywidth`)
 local ASCII_PRINT_MIN = 0x20 -- ' ' (first printable ASCII)
 local ASCII_DEL = 0x7F -- DEL control character
 local ASCII_LIMIT = 0x80 -- first non-ASCII byte
-local ASCII_PROBE = string.byte("a") -- neutral base char for combining-mark probing
 local MEMLINE_NUL = 0x0A -- Neovim memline encodes embedded NUL bytes as LF (`\n`)
 
 -- UTF-8 decoding constants (RFC 3629).
@@ -49,8 +50,10 @@ local UTF8_3B_CP_MIN = 0x0800 -- smallest valid codepoint for 3-byte UTF-8 (reje
 local UTF16_SURROGATE_MIN = 0xD800 -- UTF-16 surrogates are invalid in UTF-8
 local UTF16_SURROGATE_MAX = 0xDFFF
 
--- Unicode BMP blocks that are context-sensitive (joining, combining, variation selectors, controls)
--- and therefore must never be cached as standalone fixed-width codepoints.
+-- Context-sensitive BMP blocks that cannot be detected solely by probing `"a" .. ch .. "a"`
+-- (e.g. C1 controls, Hangul Jamo conjoining sequences, format/bidi controls, specials).
+-- Note: combining marks, Variation Selectors (U+FE00..FE0F), and BOM (U+FEFF) are already caught
+-- by the `"a" .. ch .. "a"` width check in `M.learn`.
 local C1_CTRL_END = 0x00A0 -- U+0080..U+009F: C1 controls (display depends on 'isprint')
 local HANGUL_JAMO_MIN = 0x1100 -- U+1100..U+11FF: Hangul Jamo (L/V/T conjoin across codepoints)
 local HANGUL_JAMO_MAX = 0x11FF
@@ -60,42 +63,12 @@ local HANGUL_EXT_A_MIN = 0xA960 -- U+A960..U+A97F: Hangul Jamo Extended-A
 local HANGUL_EXT_A_MAX = 0xA97F
 local HANGUL_EXT_B_MIN = 0xD7B0 -- U+D7B0..U+D7FF: Hangul Jamo Extended-B
 local HANGUL_EXT_B_MAX = 0xD7FF
-local VAR_SEL_MIN = 0xFE00 -- U+FE00..U+FE0F: Variation Selectors (e.g. VS16 widens preceding emoji)
-local VAR_SEL_MAX = 0xFE0F
-local BOM_CP = 0xFEFF -- U+FEFF: BOM / Zero Width No-Break Space
 local SPECIALS_MIN = 0xFFF0 -- U+FFF0..U+FFFF: Specials (annotations, replacement char)
 
 local M = {}
 
 local cw = ffi.new("uint8_t[?]", BMP_SIZE)
 M.table = cw
-
-local buf_size = 8192
-local char_buf = ffi.new("unsigned char[?]", buf_size + 1)
-local probe_buf = ffi.new("unsigned char[16]")
-
-local function ensure_buf(len)
-  if len >= buf_size then
-    buf_size = math.max(buf_size * 2, len + 1)
-    char_buf = ffi.new("unsigned char[?]", buf_size + 1)
-  end
-end
-
-local linetabsize_void = ffi.typeof("void *")
-pcall(ffi.cdef, "int linetabsize_col(int startcol, unsigned char *s);")
-pcall(ffi.cdef, "int utf_ptr2cells(const unsigned char *p);")
-pcall(ffi.cdef, "int utfc_ptr2len(const unsigned char *p);")
-
-local has_linetabsize = pcall(function()
-  return C.linetabsize_col(0, ffi.cast(linetabsize_void, "a"))
-end)
-local has_utf_cells = pcall(function()
-  local vp = ffi.cast(linetabsize_void, "a")
-  return C.utf_ptr2cells(vp), C.utfc_ptr2len(vp)
-end)
-
-M.has_linetabsize = has_linetabsize
-M.has_utf_cells = has_utf_cells
 
 local last_ambiwidth = nil
 local last_isprint = nil
@@ -110,8 +83,6 @@ local function is_cacheable_bmp(cp)
     and not (cp >= GEN_PUNCT_MIN and cp <= GEN_PUNCT_MAX)
     and not (cp >= HANGUL_EXT_A_MIN and cp <= HANGUL_EXT_A_MAX)
     and not (cp >= HANGUL_EXT_B_MIN and cp <= HANGUL_EXT_B_MAX)
-    and not (cp >= VAR_SEL_MIN and cp <= VAR_SEL_MAX)
-    and cp ~= BOM_CP
     and cp < SPECIALS_MIN
 end
 
@@ -134,8 +105,8 @@ function M.sync_options()
   end
 end
 
---- Learn a BMP codepoint's display width safely via Neovim's `utf_ptr2cells` / `utfc_ptr2len`.
---- Sandwiches the codepoint between neutral ASCII bytes (`'a' .. cp .. 'a'`) to reject
+--- Learn a BMP codepoint's display width safely via `vim.api.nvim_strwidth`.
+--- Sandwiches the codepoint between neutral ASCII bytes (`"a" .. ch .. "a"`) to reject
 --- combining marks that attach to a preceding or following character.
 ---@param cp integer BMP codepoint in `[0x80, 0xFFFF]`
 ---@param p ffi.cdata* const uint8_t*
@@ -144,35 +115,18 @@ end
 ---@return integer encoded `CACHE_UNSAFE` or `cells + CACHE_WIDTH_BIAS`
 function M.learn(cp, p, idx, len)
   local v = CACHE_UNSAFE
-  if has_utf_cells and is_cacheable_bmp(cp) then
-    probe_buf[0] = ASCII_PROBE
-    for k = 0, len - 1 do
-      probe_buf[1 + k] = p[idx + k]
-    end
-    probe_buf[1 + len] = ASCII_PROBE
-    probe_buf[2 + len] = 0
-
-    local p1 = ffi.cast(linetabsize_void, probe_buf + 1)
-    local cells = C.utf_ptr2cells(p1)
-    local standalone_prev = C.utfc_ptr2len(ffi.cast(linetabsize_void, probe_buf)) == 1
-    local standalone_next = C.utfc_ptr2len(p1) == len
-    if cells > 0 and cells <= MAX_SAFE_CELLS and standalone_prev and standalone_next then
-      -- Also verify linetabsize_col agrees (catches any special 'isprint' / 'listchars' cases)
-      if has_linetabsize then
-        probe_buf[1 + len] = 0
-        if C.linetabsize_col(0, p1) == cells then
-          v = cells + CACHE_WIDTH_BIAS
-        end
-      else
-        v = cells + CACHE_WIDTH_BIAS
-      end
+  if is_cacheable_bmp(cp) then
+    local ch = ffi.string(p + idx, len)
+    local cells = nvim_strwidth(ch)
+    if cells > 0 and cells <= MAX_SAFE_CELLS and nvim_strwidth("a" .. ch .. "a") == cells + 2 then
+      v = cells + CACHE_WIDTH_BIAS
     end
   end
   cw[cp] = v
   return v
 end
 
---- Tier 2 fallback: exact Neovim display width via `linetabsize_col` (or `strdisplaywidth`).
+--- Tier 2 fallback: exact Neovim display width via `nvim_strwidth` (or `strdisplaywidth` if tabbed).
 ---@param p ffi.cdata* const uint8_t*
 ---@param s integer 0-based start offset
 ---@param e integer 0-based exclusive end offset
@@ -183,21 +137,27 @@ function M.slow_width_ptr(p, s, e, from_memline)
   if len <= 0 then
     return 0
   end
-  ensure_buf(len)
-  ffi.copy(char_buf, p + s, len)
-  char_buf[len] = 0
-  if from_memline then
-    -- Restore memline-encoded LF back to NUL so width truncates at NUL just like Lua strings.
-    for k = 0, len - 1 do
-      if char_buf[k] == MEMLINE_NUL then
-        char_buf[k] = 0
-      end
+  local has_tab = false
+  local eff_len = len
+  local nul_byte = from_memline and MEMLINE_NUL or 0
+  for k = 0, len - 1 do
+    local b = p[s + k]
+    if b == nul_byte then
+      -- Truncate at embedded NUL (matches C-string width semantics and avoids Vimscript Blob errors).
+      eff_len = k
+      break
+    elseif b == ASCII_TAB then
+      has_tab = true
     end
   end
-  if has_linetabsize then
-    return C.linetabsize_col(s, ffi.cast(linetabsize_void, char_buf)) - s
+  if eff_len <= 0 then
+    return 0
   end
-  return vim.fn.strdisplaywidth(ffi.string(char_buf, len), s)
+  local str = ffi.string(p + s, eff_len)
+  if has_tab then
+    return strdisplaywidth(str, s)
+  end
+  return nvim_strwidth(str)
 end
 
 --- Exact display width of byte slice `[s, e)` of pointer `p`.
