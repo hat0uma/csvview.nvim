@@ -167,4 +167,192 @@ describe("csvview", function()
       csvview.disable(bufnr)
     end)
   end)
+
+  describe("multiple buffers enabled simultaneously", function()
+    config.setup()
+    csvview.setup()
+    local ns = vim.api.nvim_get_namespaces()["csv_extmark"]
+    local saved_ambiwidth, saved_fillchars, saved_listchars, saved_cellwidths
+    local bufs, extra_wins
+
+    before_each(function()
+      saved_ambiwidth = vim.o.ambiwidth
+      saved_fillchars = vim.o.fillchars
+      saved_listchars = vim.o.listchars
+      saved_cellwidths = vim.fn.getcellwidths()
+      vim.fn.setcellwidths({})
+      bufs = {}
+      extra_wins = {}
+    end)
+
+    after_each(function()
+      for _, b in ipairs(bufs) do
+        if vim.api.nvim_buf_is_valid(b) then
+          if csvview.is_enabled(b) then
+            csvview.disable(b)
+          end
+          pcall(vim.api.nvim_buf_delete, b, { force = true })
+        end
+      end
+      for _, w in ipairs(extra_wins) do
+        if vim.api.nvim_win_is_valid(w) then
+          pcall(vim.api.nvim_win_close, w, true)
+        end
+      end
+      vim.o.ambiwidth = saved_ambiwidth
+      vim.o.fillchars = saved_fillchars
+      vim.o.listchars = saved_listchars
+      vim.fn.setcellwidths(saved_cellwidths)
+    end)
+
+    it("renders both buffers accurately when enabled concurrently with different options", function()
+      local buf1 = vim.api.nvim_create_buf(false, true)
+      local buf2 = vim.api.nvim_create_buf(false, true)
+      bufs = { buf1, buf2 }
+
+      -- Build 5,000-row buffers so multi-block bulk parsing naturally runs for both.
+      local lines1 = {
+        "name,note,num",
+        "日本語,a,1",
+        'bob,"multi',
+        'line",25',
+      }
+      for i = 5, 5000 do
+        lines1[i] = string.format("r%d,x,%d", i, i)
+      end
+
+      local lines2 = {
+        "id;label;val",
+        "1;東京;ok",
+        "2;ab;longval",
+      }
+      for i = 4, 5000 do
+        lines2[i] = string.format("%d;c%d;v%d", i, i, i)
+      end
+
+      vim.api.nvim_buf_set_lines(buf1, 0, -1, false, lines1)
+      vim.api.nvim_buf_set_lines(buf2, 0, -1, false, lines2)
+
+      local win1 = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(win1, buf1)
+      vim.cmd("vsplit")
+      local win2 = vim.api.nvim_get_current_win()
+      extra_wins = { win2 }
+      vim.api.nvim_win_set_buf(win2, buf2)
+
+      -- Enable both buffers back-to-back without waiting in between.
+      csvview.enable(buf1, {
+        parser = { delimiter = "," },
+        view = { display_mode = "highlight", spacing = 2, min_column_width = 5, header_lnum = false },
+      })
+      csvview.enable(buf2, {
+        parser = { delimiter = ";" },
+        view = { display_mode = "border", spacing = 2, min_column_width = 5, header_lnum = false },
+      })
+
+      assert.is_true(vim.wait(5000, function()
+        return csvview.is_enabled(buf1) and csvview.is_enabled(buf2)
+      end))
+      vim.cmd("redraw!")
+
+      -- Verify top visible rendered lines on both buffers.
+      local actual1 = testutil.get_lines_with_extmarks(buf1, ns)
+      -- buf1 widths: col1 max = 6 ("日本語"), col2 max = 6 ("\"multi"), col3 max = 5 (min_column_width)
+      assert.are.same("name    ,note    ,num    ", actual1[1])
+      assert.are.same("日本語  ,a       ,      1", actual1[2])
+      assert.are.same('bob     ,"multi  ', actual1[3])
+      assert.are.same('         line"   ,     25', actual1[4])
+
+      local actual2 = testutil.get_lines_with_extmarks(buf2, ns)
+      -- buf2 widths: col1 max = 5 (min=5, "5000"=4), col2 max = 5 (min=5, "c5000"=5), col3 max = 7 ("longval")
+      assert.are.same("id     │label  │val      ", actual2[1])
+      assert.are.same("      1│東京   │ok       ", actual2[2])
+      assert.are.same("      2│ab     │longval  ", actual2[3])
+
+      -- Disabling buf1 must not affect buf2's view or rendering.
+      csvview.disable(buf1)
+      assert.is_false(csvview.is_enabled(buf1))
+      assert.is_true(csvview.is_enabled(buf2))
+      vim.cmd("redraw!")
+      local actual2_after = testutil.get_lines_with_extmarks(buf2, ns)
+      assert.are.same("id     │label  │val      ", actual2_after[1])
+      assert.are.same("      1│東京   │ok       ", actual2_after[2])
+      assert.are.same("      2│ab     │longval  ", actual2_after[3])
+    end)
+
+    it("re-renders all enabled buffers when ambiwidth OptionSet fires", function()
+      vim.o.fillchars = ""
+      vim.o.listchars = ""
+      vim.o.ambiwidth = "single"
+
+      local buf1 = vim.api.nvim_create_buf(false, true)
+      local buf2 = vim.api.nvim_create_buf(false, true)
+      bufs = { buf1, buf2 }
+
+      vim.api.nvim_buf_set_lines(buf1, 0, -1, false, {
+        "sym,val",
+        "ΩΩΩΩ,1",
+        "abcdef,2",
+      })
+      vim.api.nvim_buf_set_lines(buf2, 0, -1, false, {
+        "k,v",
+        "①②③④,x",
+        "abcdef,y",
+      })
+
+      local win1 = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(win1, buf1)
+      vim.cmd("vsplit")
+      local win2 = vim.api.nvim_get_current_win()
+      extra_wins = { win2 }
+      vim.api.nvim_win_set_buf(win2, buf2)
+
+      csvview.enable(buf1, {
+        view = { display_mode = "highlight", spacing = 2, min_column_width = 5, header_lnum = false },
+      })
+      csvview.enable(buf2, {
+        view = { display_mode = "border", spacing = 2, min_column_width = 5, header_lnum = false },
+      })
+
+      assert.is_true(vim.wait(2000, function()
+        return csvview.is_enabled(buf1) and csvview.is_enabled(buf2)
+      end))
+      vim.cmd("redraw!")
+
+      -- Under ambiwidth=single: "ΩΩΩΩ" and "①②③④" have width 4, so "abcdef" (width 6) sets col1 = 6.
+      assert.are.same({
+        "sym     ,val    ",
+        "ΩΩΩΩ    ,      1",
+        "abcdef  ,      2",
+      }, testutil.get_lines_with_extmarks(buf1, ns))
+      assert.are.same({
+        "k       │v      ",
+        "①②③④    │x      ",
+        "abcdef  │y      ",
+      }, testutil.get_lines_with_extmarks(buf2, ns))
+
+      -- Switch to ambiwidth=double and trigger OptionSet (as interactive Neovim does after VimEnter).
+      vim.o.ambiwidth = "double"
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "ambiwidth" })
+
+      local views = require("csvview.view")
+      assert.is_true(vim.wait(2000, function()
+        local v1, v2 = views.get(buf1), views.get(buf2)
+        return v1 ~= nil and v2 ~= nil and not v1:is_locked() and not v2:is_locked()
+      end))
+      vim.cmd("redraw!")
+
+      -- Under ambiwidth=double: "ΩΩΩΩ" and "①②③④" have width 8, expanding col1 to 8 on BOTH buffers.
+      assert.are.same({
+        "sym       ,val    ",
+        "ΩΩΩΩ  ,      1",
+        "abcdef    ,      2",
+      }, testutil.get_lines_with_extmarks(buf1, ns))
+      assert.are.same({
+        "k         │v      ",
+        "①②③④  │x      ",
+        "abcdef    │y      ",
+      }, testutil.get_lines_with_extmarks(buf2, ns))
+    end)
+  end)
 end)
