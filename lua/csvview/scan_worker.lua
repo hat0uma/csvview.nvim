@@ -125,22 +125,22 @@ function M.create_handler(ffi_t)
   ffi_t.cdef("void *realloc(void *ptr, size_t size);")
 
   local cls = ffi_t.new("uint8_t[256]")
-  local last_d, last_q = -1, -1
+  local last_delim, last_quote = -1, -1
 
-  -- Reusable per-worker scratch buffers for scanned field widths and multiline line counts.
-  local w_cap = 256
-  local w_buf = ffi_t.new("int32_t[?]", w_cap)
-  local ml_nf = ffi_t.new("uint32_t[?]", 1024)
+  -- Reusable per-worker scratch buffers for scanned field widths and multiline line field counts.
+  local widths_cap = 256
+  local widths_buf = ffi_t.new("int32_t[?]", widths_cap)
+  local multiline_field_counts = ffi_t.new("uint32_t[?]", 1024)
 
   ---@param need integer
-  local function ensure_wbuf(need)
-    if need > w_cap then
-      while need > w_cap do
-        w_cap = w_cap * 2
+  local function ensure_widths_buf(need)
+    if need > widths_cap then
+      while need > widths_cap do
+        widths_cap = widths_cap * 2
       end
-      local grown = ffi_t.new("int32_t[?]", w_cap)
-      ffi_t.copy(grown, w_buf, ffi_t.sizeof(w_buf))
-      w_buf = grown
+      local grown = ffi_t.new("int32_t[?]", widths_cap)
+      ffi_t.copy(grown, widths_buf, ffi_t.sizeof(widths_buf))
+      widths_buf = grown
     end
   end
 
@@ -148,101 +148,101 @@ function M.create_handler(ffi_t)
   -- Block Accumulator (owned exclusively by this worker VM; 1 job at a time)
   ------------------------------------------------------------------------------
   local cur_job ---@type CsvView.ScanJob
-  local cur_bmax ---@type ffi.cdata*
-  local cur_bmax_cap = 0
+  local cur_col_max ---@type ffi.cdata*
+  local cur_col_max_cap = 0
   local cur_holders ---@type ffi.cdata*
   local cur_slow_rows ---@type ffi.cdata*
-  local cur_nc = 0
+  local cur_max_cols = 0
   local cur_slow_count = 0
   local cur_oom = 0
 
   ---@param job CsvView.ScanJob
   local function begin_job(job)
     cur_job = job
-    cur_bmax = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
-    cur_bmax_cap = job.bmax_cap
+    cur_col_max = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
+    cur_col_max_cap = job.bmax_cap
     cur_holders = job.holders
     cur_slow_rows = job.slow_rows
-    cur_nc = 0
+    cur_max_cols = 0
     cur_slow_count = 0
     cur_oom = 0
 
-    for c = 0, cur_bmax_cap - 1 do
-      cur_bmax[c] = -1
+    for col = 0, cur_col_max_cap - 1 do
+      cur_col_max[col] = -1
     end
-    for w = 0, 31 do
-      cur_holders[w] = 0
+    for word_idx = 0, 31 do
+      cur_holders[word_idx] = 0
     end
   end
 
   ---@param need integer 0-based column index that must be addressable
   ---@return boolean ok
-  local function grow_bmax(need)
-    local cap = cur_bmax_cap
-    local ncap = cap > 0 and cap or 64
-    while ncap <= need do
-      ncap = ncap * 2
+  local function grow_col_max(need)
+    local cap = cur_col_max_cap
+    local new_cap = cap > 0 and cap or 64
+    while new_cap <= need do
+      new_cap = new_cap * 2
     end
     local old_ptr = ffi_t.cast("void *", ffi_t.cast("uintptr_t", cur_job.bmax_ptr))
-    local new_ptr = C_t.realloc(old_ptr, ncap * 4)
+    local new_ptr = C_t.realloc(old_ptr, new_cap * 4)
     if new_ptr == nil then
       cur_oom = 1
       return false
     end
     local typed = ffi_t.cast("int32_t *", new_ptr)
-    for c = cap, ncap - 1 do
-      typed[c] = -1
+    for col = cap, new_cap - 1 do
+      typed[col] = -1
     end
     cur_job.bmax_ptr = ffi_t.cast("uint64_t", ffi_t.cast("uintptr_t", new_ptr))
-    cur_job.bmax_cap = ncap
-    cur_bmax = typed
-    cur_bmax_cap = ncap
+    cur_job.bmax_cap = new_cap
+    cur_col_max = typed
+    cur_col_max_cap = new_cap
     return true
   end
 
   --- Record a row's structural metadata into the active job's output arrays.
   ---@param row integer
   ---@param kind integer
-  ---@param nf integer
+  ---@param field_count integer
   ---@param aux integer
-  ---@param skipped integer
-  ---@param flags integer
-  local function write_row(row, kind, nf, aux, skipped, flags)
+  ---@param col_offset integer
+  ---@param row_flags integer
+  local function write_row(row, kind, field_count, aux, col_offset, row_flags)
     cur_job.kind[row] = kind
-    cur_job.nf[row] = nf
+    cur_job.nf[row] = field_count
     cur_job.aux[row] = aux
-    cur_job.skipped[row] = skipped
-    cur_job.flags[row] = flags
+    cur_job.skipped[row] = col_offset
+    cur_job.flags[row] = row_flags
   end
 
-  --- Fold `nf` pre-scanned field widths from `w_buf[w_off .. w_off+nf-1]` into `cur_bmax`,
-  --- updating `cur_nc`, `cur_holders`, and `cur_slow_rows`. Returns `false` on OOM.
+  --- Fold `field_count` pre-scanned field widths from `widths_buf[widths_offset ..]` into `cur_col_max`,
+  --- updating `cur_max_cols`, `cur_holders`, and `cur_slow_rows`. Returns `false` on OOM.
   ---@param row integer 0-based row index within block
   ---@param col_offset integer 0-based starting column index
-  ---@param w_off integer 0-based starting offset inside `w_buf`
-  ---@param nf integer number of fields on this row
+  ---@param widths_offset integer 0-based starting offset inside `widths_buf`
+  ---@param field_count integer number of fields on this row
   ---@return boolean ok
-  local function fold_row_widths(row, col_offset, w_off, nf)
-    if nf <= 0 then
+  local function fold_row_widths(row, col_offset, widths_offset, field_count)
+    if field_count <= 0 then
       return true
     end
-    local max_col = col_offset + nf
-    if max_col > cur_bmax_cap and not grow_bmax(max_col - 1) then
+    local max_col = col_offset + field_count
+    if max_col > cur_col_max_cap and not grow_col_max(max_col - 1) then
       return false
     end
-    if max_col > cur_nc then
-      cur_nc = max_col
+    if max_col > cur_max_cols then
+      cur_max_cols = max_col
     end
-    local bmax = cur_bmax
+    local col_max = cur_col_max
     local is_holder = false
     local is_slow = false
-    for j = 0, nf - 1 do
-      local w = w_buf[w_off + j]
-      if w >= 0 then
-        local cur = bmax[col_offset + j]
-        if w >= cur then
-          if w > cur then
-            bmax[col_offset + j] = w
+    for j = 0, field_count - 1 do
+      local field_width = widths_buf[widths_offset + j]
+      if field_width >= 0 then
+        local existing_max = col_max[col_offset + j]
+        if field_width >= existing_max then
+          if field_width > existing_max then
+            col_max[col_offset + j] = field_width
           end
           is_holder = true
         end
@@ -251,8 +251,8 @@ function M.create_handler(ffi_t)
       end
     end
     if is_holder then
-      local wi = rshift(row, 5)
-      cur_holders[wi] = bor(cur_holders[wi], lshift(1, band(row, 31)))
+      local word_index = rshift(row, 5)
+      cur_holders[word_index] = bor(cur_holders[word_index], lshift(1, band(row, 31)))
     end
     if is_slow then
       cur_slow_rows[cur_slow_count] = row
@@ -262,17 +262,17 @@ function M.create_handler(ffi_t)
   end
 
   ---@param uniform integer
-  ---@param uniform_nf integer
-  ---@param spec_inq integer
-  ---@param end_inq integer
+  ---@param uniform_fields integer
+  ---@param speculated_in_quote integer
+  ---@param ended_in_quote integer
   ---@param prefix_rows integer
   ---@param suffix_start integer
-  local function finish_job(uniform, uniform_nf, spec_inq, end_inq, prefix_rows, suffix_start)
-    cur_job.nc = cur_nc
-    cur_job.uniform = (uniform ~= 0 and uniform_nf >= 0 and end_inq == 0) and 1 or 0
-    cur_job.uniform_nf = uniform_nf >= 0 and uniform_nf or 0
-    cur_job.spec_inq = spec_inq
-    cur_job.end_inq = end_inq
+  local function finish_job(uniform, uniform_fields, speculated_in_quote, ended_in_quote, prefix_rows, suffix_start)
+    cur_job.nc = cur_max_cols
+    cur_job.uniform = (uniform ~= 0 and uniform_fields >= 0 and ended_in_quote == 0) and 1 or 0
+    cur_job.uniform_nf = uniform_fields >= 0 and uniform_fields or 0
+    cur_job.spec_inq = speculated_in_quote
+    cur_job.end_inq = ended_in_quote
     cur_job.prefix_rows = prefix_rows
     cur_job.suffix_start = suffix_start
     cur_job.slow_count = cur_slow_count
@@ -288,23 +288,23 @@ function M.create_handler(ffi_t)
   --- (pre-warmed by `width.lua`) lets non-ASCII/CJK fields be measured lock-free in parallel.
   --- Returns `>= 0` for exact width, or `-1` if the row requires main-thread resolution (`slow_rows`).
   ---@param width_cache ffi.cdata*
-  ---@param p ffi.cdata*
-  ---@param s integer
-  ---@param e integer
+  ---@param bytes ffi.cdata*
+  ---@param start_pos integer
+  ---@param end_pos integer
   ---@return integer
-  local function wide_worker(width_cache, p, s, e)
-    local w = 0
-    local i = s
-    while i < e do
-      local b = p[i]
-      if b < ASCII_LIMIT then
-        if b < ASCII_PRINT_MIN or b == ASCII_DEL then
+  local function measure_cached_width(width_cache, bytes, start_pos, end_pos)
+    local total_width = 0
+    local i = start_pos
+    while i < end_pos do
+      local byte = bytes[i]
+      if byte < ASCII_LIMIT then
+        if byte < ASCII_PRINT_MIN or byte == ASCII_DEL then
           return -1
         end
-        w = w + 1
+        total_width = total_width + 1
         i = i + 1
       else
-        local codepoint, len = decode_bmp(p, i, e)
+        local codepoint, len = decode_bmp(bytes, i, end_pos)
         if not codepoint then
           return -1
         end
@@ -312,76 +312,76 @@ function M.create_handler(ffi_t)
         if cached == CACHE_EMPTY or cached == CACHE_UNSAFE then
           return -1
         end
-        w = w + cached - CACHE_WIDTH_BIAS
+        total_width = total_width + cached - CACHE_WIDTH_BIAS
         i = i + len
       end
     end
-    return w
+    return total_width
   end
 
   --- Unified CSV line scanner for both single-line records and multiline continuation lines.
-  --- Writes each field's display width (or `-1` if slow) into `w_buf[w_off .. w_off+nf-1]`.
+  --- Writes each field's display width (or `-1` if slow) into `widths_buf[widths_offset ..]`.
   ---@param width_cache ffi.cdata*
   ---@param data ffi.cdata*
   ---@param pos integer
-  ---@param q integer
-  ---@param inq boolean
-  ---@param w_off integer
-  ---@return integer nf
-  ---@return boolean inq_out
+  ---@param quote_byte integer
+  ---@param in_quote boolean
+  ---@param widths_offset integer
+  ---@return integer field_count
+  ---@return boolean in_quote_out
   ---@return integer next_pos
-  local function scan_line(width_cache, data, pos, q, inq, w_off)
+  local function scan_line(width_cache, data, pos, quote_byte, in_quote, widths_offset)
     local i = pos
-    local s = pos
-    local hi = false
-    local nf = 0
+    local field_start = pos
+    local has_non_ascii = false
+    local field_count = 0
     while true do
-      local k = cls[data[i]]
-      while k == CLS_ASCII do
+      local char_class = cls[data[i]]
+      while char_class == CLS_ASCII do
         i = i + 1
-        k = cls[data[i]]
+        char_class = cls[data[i]]
       end
-      if k == CLS_END then
+      if char_class == CLS_END then
         break
-      elseif inq then
-        if k == CLS_QUOTE then
-          if data[i + 1] == q then
+      elseif in_quote then
+        if char_class == CLS_QUOTE then
+          if data[i + 1] == quote_byte then
             i = i + 2
           else
-            inq = false
+            in_quote = false
             i = i + 1
           end
         else
-          if k == CLS_WIDE then
-            hi = true
+          if char_class == CLS_WIDE then
+            has_non_ascii = true
           end
           i = i + 1
         end
-      elseif k == CLS_DELIM then
-        local idx = w_off + nf
-        if idx >= w_cap then
-          ensure_wbuf(idx + 1)
+      elseif char_class == CLS_DELIM then
+        local idx = widths_offset + field_count
+        if idx >= widths_cap then
+          ensure_widths_buf(idx + 1)
         end
-        w_buf[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
-        nf = nf + 1
+        widths_buf[idx] = has_non_ascii and measure_cached_width(width_cache, data, field_start, i) or (i - field_start)
+        field_count = field_count + 1
         i = i + 1
-        s = i
-        hi = false
-      elseif k == CLS_QUOTE then
-        inq = true
+        field_start = i
+        has_non_ascii = false
+      elseif char_class == CLS_QUOTE then
+        in_quote = true
         i = i + 1
       else
-        hi = true
+        has_non_ascii = true
         i = i + 1
       end
     end
-    local idx = w_off + nf
-    if idx >= w_cap then
-      ensure_wbuf(idx + 1)
+    local idx = widths_offset + field_count
+    if idx >= widths_cap then
+      ensure_widths_buf(idx + 1)
     end
-    w_buf[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
-    nf = nf + 1
-    return nf, inq, i + 1
+    widths_buf[idx] = has_non_ascii and measure_cached_width(width_cache, data, field_start, i) or (i - field_start)
+    field_count = field_count + 1
+    return field_count, in_quote, i + 1
   end
 
   --- Scan continuation lines of an open-quote multiline record starting at `rec_start`,
@@ -391,36 +391,45 @@ function M.create_handler(ffi_t)
   ---@param width_cache ffi.cdata*
   ---@param data ffi.cdata*
   ---@param pos integer
-  ---@param q integer
-  ---@param max_la integer
+  ---@param quote_byte integer
+  ---@param max_lookahead integer
   ---@param nrows integer
   ---@param rec_start integer
-  ---@param nf0 integer
+  ---@param first_line_fields integer
   ---@return integer next_row
   ---@return integer next_pos
   ---@return boolean crossed
-  local function scan_multiline_record(width_cache, data, pos, q, max_la, nrows, rec_start, nf0)
-    ml_nf[0] = nf0
-    local w_used = nf0
-    local rel = 0
+  local function scan_multiline_record(
+    width_cache,
+    data,
+    pos,
+    quote_byte,
+    max_lookahead,
+    nrows,
+    rec_start,
+    first_line_fields
+  )
+    multiline_field_counts[0] = first_line_fields
+    local widths_used = first_line_fields
+    local cont_lines = 0
     local terminated = true
     local crossed = false
 
     while true do
-      if rel >= max_la then
+      if cont_lines >= max_lookahead then
         terminated = false
         break
       end
-      if rec_start + rel + 1 >= nrows then
+      if rec_start + cont_lines + 1 >= nrows then
         crossed = true
         break
       end
-      rel = rel + 1
-      local nf_k, still_inq, np = scan_line(width_cache, data, pos, q, true, w_used)
-      pos = np
-      ml_nf[rel] = nf_k
-      w_used = w_used + nf_k
-      if not still_inq then
+      cont_lines = cont_lines + 1
+      local cont_fields, still_in_quote, next_pos = scan_line(width_cache, data, pos, quote_byte, true, widths_used)
+      pos = next_pos
+      multiline_field_counts[cont_lines] = cont_fields
+      widths_used = widths_used + cont_fields
+      if not still_in_quote then
         break
       end
     end
@@ -429,26 +438,26 @@ function M.create_handler(ffi_t)
       return rec_start, pos, true
     end
 
-    local fl = terminated and TERM_FLAG or 0
-    write_row(rec_start, rel > 0 and ML_START_KIND or SINGLE_KIND, nf0, rel, 0, fl)
-    if not fold_row_widths(rec_start, 0, 0, nf0) then
-      return rec_start + rel + 1, pos, false
+    local row_flags = terminated and TERM_FLAG or 0
+    write_row(rec_start, cont_lines > 0 and ML_START_KIND or SINGLE_KIND, first_line_fields, cont_lines, 0, row_flags)
+    if not fold_row_widths(rec_start, 0, 0, first_line_fields) then
+      return rec_start + cont_lines + 1, pos, false
     end
 
-    local w_off = nf0
-    local sk = nf0 > 1 and (nf0 - 1) or 0
-    for k = 1, rel do
-      local rcur = rec_start + k
-      local rnf = ml_nf[k]
-      write_row(rcur, ML_CONT_KIND, rnf, k, sk, fl)
-      if not fold_row_widths(rcur, sk, w_off, rnf) then
-        return rec_start + rel + 1, pos, false
+    local widths_offset = first_line_fields
+    local col_offset = first_line_fields > 1 and (first_line_fields - 1) or 0
+    for offset = 1, cont_lines do
+      local cont_row = rec_start + offset
+      local row_fields = multiline_field_counts[offset]
+      write_row(cont_row, ML_CONT_KIND, row_fields, offset, col_offset, row_flags)
+      if not fold_row_widths(cont_row, col_offset, widths_offset, row_fields) then
+        return rec_start + cont_lines + 1, pos, false
       end
-      w_off = w_off + rnf
-      sk = sk + (rnf > 1 and (rnf - 1) or 0)
+      widths_offset = widths_offset + row_fields
+      col_offset = col_offset + (row_fields > 1 and (row_fields - 1) or 0)
     end
 
-    return rec_start + rel + 1, pos, false
+    return rec_start + cont_lines + 1, pos, false
   end
 
   ------------------------------------------------------------------------------
@@ -457,41 +466,52 @@ function M.create_handler(ffi_t)
 
   ---@param job CsvView.ScanJob
   return function(job)
-    local d, q = job.delim, job.quote
-    if d ~= last_d or q ~= last_q then
-      fill_cls(cls, d, q)
-      last_d, last_q = d, q
+    local delim_byte, quote_byte = job.delim, job.quote
+    if delim_byte ~= last_delim or quote_byte ~= last_quote then
+      fill_cls(cls, delim_byte, quote_byte)
+      last_delim, last_quote = delim_byte, quote_byte
     end
 
     local width_cache = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.cw_ptr))
     local data = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.data_ptr))
-    local cbuf = job.ncomments > 0 and ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.comment_ptr)) or nil
-    local ncomments = job.ncomments
+    local comment_buf = job.ncomments > 0 and ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.comment_ptr))
+      or nil
+    local num_comments = job.ncomments
     local comment_lines = job.comment_lines
     local start_lnum = job.start_lnum
     local nrows = job.nrows
-    local max_la = job.max_lookahead
-    local exp_cols = job.expected_ncols
+    local max_lookahead = job.max_lookahead
+    local expected_ncols = job.expected_ncols
 
     begin_job(job)
 
-    local spec_inq, row, pos =
-      speculate_start(cls, data, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
+    local speculated_in_quote, row, pos = speculate_start(
+      cls,
+      data,
+      nrows,
+      start_lnum,
+      comment_lines,
+      comment_buf,
+      num_comments,
+      quote_byte,
+      max_lookahead,
+      expected_ncols
+    )
     local prefix_rows = row
     local suffix_start = nrows
-    local end_inq = 0
-    local uniform = spec_inq == 0 and 1 or 0
-    local uniform_nf = -1
+    local ended_in_quote = 0
+    local uniform = speculated_in_quote == 0 and 1 or 0
+    local uniform_fields = -1
 
     while row < nrows do
-      local is_cmt = false
+      local is_comment = false
       if comment_lines > 0 and start_lnum + row <= comment_lines then
-        is_cmt = true
-      elseif ncomments > 0 and data[pos] ~= 0 then
-        is_cmt = match_comment_prefixes(data, pos, cbuf, ncomments)
+        is_comment = true
+      elseif num_comments > 0 and data[pos] ~= 0 then
+        is_comment = match_comment_prefixes(data, pos, comment_buf, num_comments)
       end
 
-      if is_cmt then
+      if is_comment then
         write_row(row, COMMENT_KIND, 0, 0, 0, 0)
         uniform = 0
         while data[pos] ~= 0 do
@@ -505,26 +525,27 @@ function M.create_handler(ffi_t)
         pos = pos + 1
         row = row + 1
       else
-        local nf0, inq, next_pos = scan_line(width_cache, data, pos, q, false, 0)
+        local first_line_fields, in_quote, next_pos = scan_line(width_cache, data, pos, quote_byte, false, 0)
         pos = next_pos
-        if not inq then
-          if not fold_row_widths(row, 0, 0, nf0) then
+        if not in_quote then
+          if not fold_row_widths(row, 0, 0, first_line_fields) then
             break
           end
-          write_row(row, SINGLE_KIND, nf0, 0, 0, TERM_FLAG)
-          if uniform_nf == -1 then
-            uniform_nf = nf0
-          elseif nf0 ~= uniform_nf then
+          write_row(row, SINGLE_KIND, first_line_fields, 0, 0, TERM_FLAG)
+          if uniform_fields == -1 then
+            uniform_fields = first_line_fields
+          elseif first_line_fields ~= uniform_fields then
             uniform = 0
           end
           row = row + 1
         else
           uniform = 0
           local crossed
-          row, pos, crossed = scan_multiline_record(width_cache, data, pos, q, max_la, nrows, row, nf0)
+          row, pos, crossed =
+            scan_multiline_record(width_cache, data, pos, quote_byte, max_lookahead, nrows, row, first_line_fields)
           if crossed then
             suffix_start = row
-            end_inq = 1
+            ended_in_quote = 1
             break
           end
           if cur_oom ~= 0 then
@@ -534,7 +555,7 @@ function M.create_handler(ffi_t)
       end
     end
 
-    finish_job(uniform, uniform_nf, spec_inq, end_inq, prefix_rows, suffix_start)
+    finish_job(uniform, uniform_fields, speculated_in_quote, ended_in_quote, prefix_rows, suffix_start)
   end
 end
 

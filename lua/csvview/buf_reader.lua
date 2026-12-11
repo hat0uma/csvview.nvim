@@ -21,8 +21,8 @@ local fn_ok = pcall(function()
   M.len_fn = C.ml_get_buf_len
   -- Always cast to `const uint8_t *` because another plugin may have declared
   -- `ml_get_buf` as returning signed `char *` (where UTF-8 bytes >= 0x80 are negative).
-  M.get_fn = function(bptr, lnum)
-    return cast(u8ptr_t, raw_get(bptr, lnum))
+  M.get_fn = function(buf_ptr, lnum)
+    return cast(u8ptr_t, raw_get(buf_ptr, lnum))
   end
 end)
 if not fn_ok then
@@ -41,26 +41,31 @@ local function ensure_probed()
   local test_ok, passed = pcall(function()
     local buf = vim.api.nvim_create_buf(false, true)
     local cleanup_ok, res = pcall(function()
-      local s1 = "abc,日本語"
-      local s2 = "a\0b"
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { s1, s2 })
-      local bptr = C.buflist_findnr(buf)
-      if bptr == nil then
+      local sample1 = "abc,日本語"
+      local sample2 = "a\0b"
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { sample1, sample2 })
+      local buf_ptr = C.buflist_findnr(buf)
+      if buf_ptr == nil then
         return false
       end
-      local p1 = cast(u8ptr_t, C.ml_get_buf(bptr, 1))
-      local n1 = C.ml_get_buf_len(bptr, 1)
+      local line1_ptr = cast(u8ptr_t, C.ml_get_buf(buf_ptr, 1))
+      local line1_len = C.ml_get_buf_len(buf_ptr, 1)
       -- Verify unsigned byte indexing on UTF-8 ('日' starts with 0xE6 = 230, never -26).
-      if p1 == nil or n1 ~= #s1 or p1[4] ~= 0xE6 or ffi.string(p1, n1) ~= s1 then
+      if
+        line1_ptr == nil
+        or line1_len ~= #sample1
+        or line1_ptr[4] ~= 0xE6
+        or ffi.string(line1_ptr, line1_len) ~= sample1
+      then
         return false
       end
-      local p2 = cast(u8ptr_t, C.ml_get_buf(bptr, 2))
-      local n2 = C.ml_get_buf_len(bptr, 2)
-      if p2 == nil or n2 ~= #s2 then
+      local line2_ptr = cast(u8ptr_t, C.ml_get_buf(buf_ptr, 2))
+      local line2_len = C.ml_get_buf_len(buf_ptr, 2)
+      if line2_ptr == nil or line2_len ~= #sample2 then
         return false
       end
       -- Memline stores embedded NUL as LF (0x0A).
-      if p2[0] ~= 97 or p2[1] ~= 10 or p2[2] ~= 98 then
+      if line2_ptr[0] ~= 97 or line2_ptr[1] ~= 10 or line2_ptr[2] ~= 98 then
         return false
       end
       return true
@@ -83,21 +88,21 @@ function M.get_buf_ptr(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
     return nil
   end
-  local bptr = C.buflist_findnr(bufnr)
-  if bptr == nil then
+  local buf_ptr = C.buflist_findnr(bufnr)
+  if buf_ptr == nil then
     return nil
   end
-  return bptr
+  return buf_ptr
 end
 
 --- Read line `lnum` (1-based) directly from Neovim's memline without Lua string allocation.
 --- Returned pointer is ONLY valid until the next call to get_line or any buffer mutation.
----@param bptr ffi.cdata*
+---@param buf_ptr ffi.cdata*
 ---@param lnum integer
 ---@return ffi.cdata* ptr const uint8_t*
 ---@return integer len byte length
-function M.get_line(bptr, lnum)
-  return cast(u8ptr_t, C.ml_get_buf(bptr, lnum)), C.ml_get_buf_len(bptr, lnum)
+function M.get_line(buf_ptr, lnum)
+  return cast(u8ptr_t, C.ml_get_buf(buf_ptr, lnum)), C.ml_get_buf_len(buf_ptr, lnum)
 end
 
 return M

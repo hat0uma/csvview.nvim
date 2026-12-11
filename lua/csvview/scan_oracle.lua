@@ -22,52 +22,52 @@ local CLS_QUOTE = M.CLS_QUOTE
 local CLS_WIDE = M.CLS_WIDE
 local CLS_END = M.CLS_END
 
---- Populate a 256-entry byte classification table for single-byte `delim` and `quote`.
+--- Populate a 256-entry byte classification table for single-byte `delim_byte` and `quote_byte`.
 --- Quote takes precedence over delimiter to match `Parser:parse_record`.
 ---@param cls ffi.cdata* uint8_t[256]
----@param delim integer
----@param quote integer
-function M.fill_cls(cls, delim, quote)
-  for b = 0, 255 do
-    if b == 0 then
-      cls[b] = CLS_END
-    elseif b == quote then
-      cls[b] = CLS_QUOTE
-    elseif b == delim then
-      cls[b] = CLS_DELIM
-    elseif b < 0x20 or b >= 0x7F then
-      cls[b] = CLS_WIDE
+---@param delim_byte integer
+---@param quote_byte integer
+function M.fill_cls(cls, delim_byte, quote_byte)
+  for byte = 0, 255 do
+    if byte == 0 then
+      cls[byte] = CLS_END
+    elseif byte == quote_byte then
+      cls[byte] = CLS_QUOTE
+    elseif byte == delim_byte then
+      cls[byte] = CLS_DELIM
+    elseif byte < 0x20 or byte >= 0x7F then
+      cls[byte] = CLS_WIDE
     else
-      cls[b] = CLS_ASCII
+      cls[byte] = CLS_ASCII
     end
   end
 end
 
 --- Check whether the NUL-terminated line at `data[pos..]` starts with any packed comment prefix.
---- `comment_buf` encodes `ncomments` entries as `[len_lo, len_hi, bytes...]`.
+--- `comment_buf` encodes `num_comments` entries as `[len_lo, len_hi, bytes...]`.
 ---@param data ffi.cdata* const uint8_t*
 ---@param pos integer 0-based byte offset of line start
 ---@param comment_buf ffi.cdata*? const uint8_t*
----@param ncomments integer
+---@param num_comments integer
 ---@return boolean
-function M.match_comment_prefixes(data, pos, comment_buf, ncomments)
+function M.match_comment_prefixes(data, pos, comment_buf, num_comments)
   ---@cast comment_buf -nil
   local offset = 0
-  for _ = 1, ncomments do
-    local plen = bor(comment_buf[offset], lshift(comment_buf[offset + 1], 8))
+  for _ = 1, num_comments do
+    local prefix_len = bor(comment_buf[offset], lshift(comment_buf[offset + 1], 8))
     offset = offset + 2
-    local match = true
-    for j = 0, plen - 1 do
-      local db = data[pos + j]
-      if db == 0 or db ~= comment_buf[offset + j] then
-        match = false
+    local matched = true
+    for j = 0, prefix_len - 1 do
+      local data_byte = data[pos + j]
+      if data_byte == 0 or data_byte ~= comment_buf[offset + j] then
+        matched = false
         break
       end
     end
-    if match then
+    if matched then
       return true
     end
-    offset = offset + plen
+    offset = offset + prefix_len
   end
   return false
 end
@@ -76,28 +76,28 @@ end
 ---@param cls ffi.cdata* uint8_t[256]
 ---@param data ffi.cdata* const uint8_t*
 ---@param pos integer 0-based byte offset of line start
----@param quote integer
+---@param quote_byte integer
 ---@param in_quote boolean
----@return integer nf field count on this line
+---@return integer field_count field count on this line
 ---@return boolean in_quote_out quote state at end of line
 ---@return integer next_pos byte offset of next line
-function M.probe_line_struct(cls, data, pos, quote, in_quote)
+function M.probe_line_struct(cls, data, pos, quote_byte, in_quote)
   local i = pos
-  local nf = 0
+  local field_count = 0
   if not in_quote and data[i] == 0 then
     return 0, false, i + 1
   end
   while true do
-    local k = cls[data[i]]
-    while k == CLS_ASCII do
+    local char_class = cls[data[i]]
+    while char_class == CLS_ASCII do
       i = i + 1
-      k = cls[data[i]]
+      char_class = cls[data[i]]
     end
-    if k == CLS_END then
-      return nf + 1, in_quote, i + 1
+    if char_class == CLS_END then
+      return field_count + 1, in_quote, i + 1
     elseif in_quote then
-      if k == CLS_QUOTE then
-        if data[i + 1] == quote then
+      if char_class == CLS_QUOTE then
+        if data[i + 1] == quote_byte then
           i = i + 2
         else
           in_quote = false
@@ -106,10 +106,10 @@ function M.probe_line_struct(cls, data, pos, quote, in_quote)
       else
         i = i + 1
       end
-    elseif k == CLS_DELIM then
-      nf = nf + 1
+    elseif char_class == CLS_DELIM then
+      field_count = field_count + 1
       i = i + 1
-    elseif k == CLS_QUOTE then
+    elseif char_class == CLS_QUOTE then
       in_quote = true
       i = i + 1
     else
@@ -130,8 +130,8 @@ local probe_line_struct = M.probe_line_struct
 ---@param start_lnum integer
 ---@param comment_lines integer
 ---@param comment_buf ffi.cdata*?
----@param ncomments integer
----@param quote integer
+---@param num_comments integer
+---@param quote_byte integer
 ---@param max_lookahead integer
 ---@param expected_ncols integer
 ---@return integer score
@@ -144,17 +144,17 @@ local function score_outside(
   start_lnum,
   comment_lines,
   comment_buf,
-  ncomments,
-  quote,
+  num_comments,
+  quote_byte,
   max_lookahead,
   expected_ncols
 )
   local score = 0
-  local recs = 0
-  while row < nrows and recs < 3 do
+  local records_scored = 0
+  while row < nrows and records_scored < 3 do
     if
       (comment_lines > 0 and start_lnum + row <= comment_lines)
-      or (ncomments > 0 and data[pos] ~= 0 and match_comment_prefixes(data, pos, comment_buf, ncomments))
+      or (num_comments > 0 and data[pos] ~= 0 and match_comment_prefixes(data, pos, comment_buf, num_comments))
     then
       while data[pos] ~= 0 do
         pos = pos + 1
@@ -162,31 +162,31 @@ local function score_outside(
       pos = pos + 1
       row = row + 1
     else
-      local nf, inq, npos = probe_line_struct(cls, data, pos, quote, false)
-      pos = npos
+      local field_count, in_quote, next_pos = probe_line_struct(cls, data, pos, quote_byte, false)
+      pos = next_pos
       row = row + 1
-      if nf > 0 then
-        if not inq then
-          recs = recs + 1
-          score = score + (nf == expected_ncols and 2 or -1)
+      if field_count > 0 then
+        if not in_quote then
+          records_scored = records_scored + 1
+          score = score + (field_count == expected_ncols and 2 or -1)
         else
-          local tot_cols = nf
+          local total_cols = field_count
           local depth = 0
-          local term = true
-          while inq do
+          local terminated = true
+          while in_quote do
             if depth >= max_lookahead or row >= nrows then
-              term = false
+              terminated = false
               break
             end
-            local nf_k, still_inq, np = probe_line_struct(cls, data, pos, quote, true)
-            pos = np
+            local cont_fields, still_in_quote, cont_next_pos = probe_line_struct(cls, data, pos, quote_byte, true)
+            pos = cont_next_pos
             row = row + 1
             depth = depth + 1
-            tot_cols = tot_cols + (nf_k - 1)
-            inq = still_inq
+            total_cols = total_cols + (cont_fields - 1)
+            in_quote = still_in_quote
           end
-          recs = recs + 1
-          score = score + ((term and tot_cols == expected_ncols) and 2 or -1)
+          records_scored = records_scored + 1
+          score = score + ((terminated and total_cols == expected_ncols) and 2 or -1)
         end
       end
     end
@@ -195,7 +195,7 @@ local function score_outside(
 end
 
 --- Speculate initial quote state at the start of a block (`0` = outside quote, `1` = inside quote).
---- When `spec_inq == 1`, `start_row` and `start_pos` advance past the speculated open-quote prefix
+--- When `speculated_in_quote == 1`, `start_row` and `start_pos` advance past the speculated open-quote prefix
 --- so the caller starts scanning at the first full record boundary inside the block.
 ---@param cls ffi.cdata* uint8_t[256]
 ---@param data ffi.cdata* const uint8_t*
@@ -203,11 +203,11 @@ end
 ---@param start_lnum integer
 ---@param comment_lines integer
 ---@param comment_buf ffi.cdata*?
----@param ncomments integer
----@param quote integer
+---@param num_comments integer
+---@param quote_byte integer
 ---@param max_lookahead integer
 ---@param expected_ncols integer
----@return integer spec_inq `0` (outside quote) or `1` (inside quote)
+---@return integer speculated_in_quote `0` (outside quote) or `1` (inside quote)
 ---@return integer start_row 0-based row index to begin scanning
 ---@return integer start_pos 0-based byte offset of `start_row`
 function M.speculate_start(
@@ -217,24 +217,24 @@ function M.speculate_start(
   start_lnum,
   comment_lines,
   comment_buf,
-  ncomments,
-  quote,
+  num_comments,
+  quote_byte,
   max_lookahead,
   expected_ncols
 )
   if start_lnum == 1 or expected_ncols <= 0 then
     return 0, 0, 0
   end
-  local is_cmt0 = (comment_lines > 0 and start_lnum <= comment_lines)
-    or (ncomments > 0 and data[0] ~= 0 and match_comment_prefixes(data, 0, comment_buf, ncomments))
-  if not is_cmt0 then
-    local nf0, inq0 = probe_line_struct(cls, data, 0, quote, false)
-    if not inq0 and nf0 == expected_ncols then
+  local first_is_comment = (comment_lines > 0 and start_lnum <= comment_lines)
+    or (num_comments > 0 and data[0] ~= 0 and match_comment_prefixes(data, 0, comment_buf, num_comments))
+  if not first_is_comment then
+    local first_fields, first_in_quote = probe_line_struct(cls, data, 0, quote_byte, false)
+    if not first_in_quote and first_fields == expected_ncols then
       return 0, 0, 0
     end
   end
 
-  local s0 = score_outside(
+  local score_outside_start = score_outside(
     cls,
     data,
     0,
@@ -243,40 +243,40 @@ function M.speculate_start(
     start_lnum,
     comment_lines,
     comment_buf,
-    ncomments,
-    quote,
+    num_comments,
+    quote_byte,
     max_lookahead,
     expected_ncols
   )
-  local r, p, inq = 0, 0, true
-  while r < nrows and r <= max_lookahead do
-    local _, still_inq, np = probe_line_struct(cls, data, p, quote, true)
-    p = np
-    r = r + 1
-    if not still_inq then
-      inq = false
+  local prefix_row, prefix_pos, in_quote = 0, 0, true
+  while prefix_row < nrows and prefix_row <= max_lookahead do
+    local _, still_in_quote, next_pos = probe_line_struct(cls, data, prefix_pos, quote_byte, true)
+    prefix_pos = next_pos
+    prefix_row = prefix_row + 1
+    if not still_in_quote then
+      in_quote = false
       break
     end
   end
-  if inq then
+  if in_quote then
     return 0, 0, 0
   end
-  local s1 = score_outside(
+  local score_inside_start = score_outside(
     cls,
     data,
-    r,
-    p,
+    prefix_row,
+    prefix_pos,
     nrows,
     start_lnum,
     comment_lines,
     comment_buf,
-    ncomments,
-    quote,
+    num_comments,
+    quote_byte,
     max_lookahead,
     expected_ncols
   )
-  if s1 > s0 then
-    return 1, r, p
+  if score_inside_start > score_outside_start then
+    return 1, prefix_row, prefix_pos
   end
   return 0, 0, 0
 end

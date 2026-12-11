@@ -252,7 +252,7 @@ function M.new(opts)
   local created = 0
   local on_slot_init = opts.on_slot_init
   local init_ok = pcall(function()
-    for w = 0, nworkers - 1 do
+    for slot_id = 0, nworkers - 1 do
       local go_sem = Semaphore.new(0, sem_opts)
       local slot_done_sem = Semaphore.new(0, sem_opts)
       if not go_sem or not slot_done_sem then
@@ -264,28 +264,28 @@ function M.new(opts)
         end
         error("semaphore creation failed")
       end
-      self._go_sems[w] = go_sem
-      self._slot_done_sems[w] = slot_done_sem
+      self._go_sems[slot_id] = go_sem
+      self._slot_done_sems[slot_id] = slot_done_sem
 
       local slot = {
-        id = w,
-        job = payloads + w,
+        id = slot_id,
+        job = payloads + slot_id,
         ok = true,
       }
-      self._slots[w] = slot
-      self._free_ids[nworkers - w] = w
-      ctrls[w].payload_ptr = M.ptr_to_u64(payloads + w)
-      ctrls[w].stop = 0
-      ctrls[w].had_error = 0
-      ctrls[w].done_hint = 0
+      self._slots[slot_id] = slot
+      self._free_ids[nworkers - slot_id] = slot_id
+      ctrls[slot_id].payload_ptr = M.ptr_to_u64(payloads + slot_id)
+      ctrls[slot_id].stop = 0
+      ctrls[slot_id].had_error = 0
+      ctrls[slot_id].done_hint = 0
 
       if on_slot_init then
         on_slot_init(slot)
       end
 
-      self._threads[w + 1] = uv.new_thread(
+      self._threads[slot_id + 1] = uv.new_thread(
         pool_worker_main,
-        ptr_to_bytes(ctrls + w),
+        ptr_to_bytes(ctrls + slot_id),
         combined_cdef,
         job_ptr_type,
         factory_bc,
@@ -295,7 +295,7 @@ function M.new(opts)
         any_done_handle,
         worker_package_path
       )
-      created = w + 1
+      created = slot_id + 1
     end
   end)
 
@@ -327,14 +327,14 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
 function WorkerPool:acquire()
-  local free = self._free_ids
-  local n = #free
-  if n == 0 then
+  local free_ids = self._free_ids
+  local num_free = #free_ids
+  if num_free == 0 then
     return nil
   end
-  local id = free[n]
-  free[n] = nil
-  return self._slots[id]
+  local slot_id = free_ids[num_free]
+  free_ids[num_free] = nil
+  return self._slots[slot_id]
 end
 
 --- Submit a prepared slot to its worker thread. Caller must not touch `slot.job` until `wait_any()` returns it.
@@ -342,12 +342,12 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@param slot CsvView.WorkerSlot<T>
 function WorkerPool:submit(slot)
-  local w = slot.id
-  local ctrl = self._ctrls[w]
+  local slot_id = slot.id
+  local ctrl = self._ctrls[slot_id]
   ctrl.had_error = 0
   ctrl.done_hint = 0
   self._in_flight = self._in_flight + 1
-  self._go_sems[w]:post()
+  self._go_sems[slot_id]:post()
 end
 
 --- Block until any in-flight worker completes its job and return its slot (or `nil` if none are in flight).
@@ -360,37 +360,37 @@ function WorkerPool:wait_any()
   end
   self._any_done_sem:wait()
 
-  local n = self._nworkers
+  local num_workers = self._nworkers
   local ctrls = self._ctrls
   local slot_done_sems = self._slot_done_sems
-  local w = -1
+  local ready_slot = -1
 
   -- Fast pass: check hinted slots first so we acquire in a single trywait in the common case.
-  for i = 0, n - 1 do
-    if ctrls[i].done_hint ~= 0 and slot_done_sems[i]:trywait() then
-      ctrls[i].done_hint = 0
-      w = i
+  for slot_id = 0, num_workers - 1 do
+    if ctrls[slot_id].done_hint ~= 0 and slot_done_sems[slot_id]:trywait() then
+      ctrls[slot_id].done_hint = 0
+      ready_slot = slot_id
       break
     end
   end
 
   -- Fallback pass: handles weak-memory reordering where done_hint is not yet visible.
-  if w < 0 then
-    for i = 0, n - 1 do
-      if slot_done_sems[i]:trywait() then
-        ctrls[i].done_hint = 0
-        w = i
+  if ready_slot < 0 then
+    for slot_id = 0, num_workers - 1 do
+      if slot_done_sems[slot_id]:trywait() then
+        ctrls[slot_id].done_hint = 0
+        ready_slot = slot_id
         break
       end
     end
   end
 
-  if w < 0 then
+  if ready_slot < 0 then
     return nil
   end
   self._in_flight = self._in_flight - 1
-  local slot = self._slots[w]
-  slot.ok = ctrls[w].had_error == 0
+  local slot = self._slots[ready_slot]
+  slot.ok = ctrls[ready_slot].had_error == 0
   return slot
 end
 
@@ -399,8 +399,8 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@param slot CsvView.WorkerSlot<T>
 function WorkerPool:release(slot)
-  local free = self._free_ids
-  free[#free + 1] = slot.id
+  local free_ids = self._free_ids
+  free_ids[#free_ids + 1] = slot.id
 end
 
 --- Stop all worker threads, join them, invoke `on_slot_free`, and release semaphore and C memory resources.
@@ -412,34 +412,34 @@ function WorkerPool:shutdown()
   self._closed = true
   active_pools[self] = nil
 
-  local n = self._nworkers
-  for w = 0, n - 1 do
-    self._ctrls[w].stop = 1
-    local go_sem = self._go_sems[w]
+  local num_workers = self._nworkers
+  for slot_id = 0, num_workers - 1 do
+    self._ctrls[slot_id].stop = 1
+    local go_sem = self._go_sems[slot_id]
     if go_sem then
       go_sem:post()
     end
   end
 
-  for w = 1, n do
-    if self._threads[w] then
-      pcall(uv.thread_join, self._threads[w])
+  for idx = 1, num_workers do
+    if self._threads[idx] then
+      pcall(uv.thread_join, self._threads[idx])
     end
   end
 
   local on_slot_free = self._on_slot_free
-  for w = 0, n - 1 do
-    if on_slot_free and self._slots[w] then
-      pcall(on_slot_free, self._slots[w])
+  for slot_id = 0, num_workers - 1 do
+    if on_slot_free and self._slots[slot_id] then
+      pcall(on_slot_free, self._slots[slot_id])
     end
   end
 
   -- Close semaphores for all slots (including a partially initialized slot if M.new aborted mid-loop).
-  for _, s in pairs(self._go_sems) do
-    s:close()
+  for _, sem in pairs(self._go_sems) do
+    sem:close()
   end
-  for _, s in pairs(self._slot_done_sems) do
-    s:close()
+  for _, sem in pairs(self._slot_done_sems) do
+    sem:close()
   end
   self._any_done_sem:close()
 

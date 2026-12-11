@@ -12,6 +12,12 @@ local reset_block_bmax = Store.reset_block_bmax
 local cast = ffi.cast
 local u8ptr_t = ffi.typeof("const uint8_t *")
 
+-- Byte classification values for `Scanner._cls`.
+local CLS_ASCII = 0 -- printable ASCII (not delimiter or quote)
+local CLS_DELIM = 1 -- first byte of delimiter
+local CLS_QUOTE = 2 -- quote byte (higher priority than delimiter)
+local CLS_WIDE = 3 -- control byte (< 0x20) or non-ASCII (>= 0x7F)
+
 local M = {}
 
 local seg_t = ffi.typeof([[
@@ -173,18 +179,17 @@ function M.new(opts, parser, bufnr)
   local delim_len = #delim_bytes
   local delim_first = delim_bytes[1]
 
-  -- Class table: 0 = printable ASCII, 1 = delim_first, 2 = quote_byte, 3 = control/non-ASCII.
-  -- Quote check has higher priority than delimiter check (matches Parser:parse_record).
+  -- Class table: quote check has higher priority than delimiter check (matches Parser:parse_record).
   local cls = ffi.new("uint8_t[256]")
-  for b = 0, 255 do
-    if b == quote_byte then
-      cls[b] = 2
-    elseif b == delim_first then
-      cls[b] = 1
-    elseif b < 0x20 or b >= 0x7F then
-      cls[b] = 3
+  for byte = 0, 255 do
+    if byte == quote_byte then
+      cls[byte] = CLS_QUOTE
+    elseif byte == delim_first then
+      cls[byte] = CLS_DELIM
+    elseif byte < 0x20 or byte >= 0x7F then
+      cls[byte] = CLS_WIDE
     else
-      cls[b] = 0
+      cls[byte] = CLS_ASCII
     end
   end
 
@@ -201,15 +206,15 @@ function M.new(opts, parser, bufnr)
   local comment_firsts = {}
   local has_empty_comment = false
   for i = 1, #raw_comments do
-    local pfx = raw_comments[i]
-    comment_prefixes[i] = pfx
-    comment_lens[i] = #pfx
-    if #pfx == 0 then
+    local prefix = raw_comments[i]
+    comment_prefixes[i] = prefix
+    comment_lens[i] = #prefix
+    if #prefix == 0 then
       has_empty_comment = true
       comment_firsts[i] = -1
     else
-      comment_firsts[i] = pfx:byte(1)
-      comment_ptrs[i] = cast(u8ptr_t, pfx)
+      comment_firsts[i] = prefix:byte(1)
+      comment_ptrs[i] = cast(u8ptr_t, prefix)
     end
   end
 
@@ -272,42 +277,42 @@ function Scanner:_ensure_ml_widths(need)
   return self._ml_widths
 end
 
-function Scanner:is_comment_ptr(lnum, p, n)
+function Scanner:is_comment_ptr(lnum, line_ptr, line_len)
   local custom = self._custom_is_comment
   if custom then
-    return custom(lnum, ffi.string(p, n))
+    return custom(lnum, ffi.string(line_ptr, line_len))
   end
-  local cl = self._comment_lines
-  if cl and lnum <= cl then
+  local comment_lines = self._comment_lines
+  if comment_lines and lnum <= comment_lines then
     return true
   end
-  local nc = self._ncomments
-  if nc == 0 then
+  local num_comments = self._ncomments
+  if num_comments == 0 then
     return false
   end
   if self._has_empty_comment then
     return true
   end
-  if n == 0 then
+  if line_len == 0 then
     return false
   end
-  local b0 = p[0]
+  local first_byte = line_ptr[0]
   local firsts = self._comment_firsts
   local lens = self._comment_lens
   local ptrs = self._comment_ptrs
-  for k = 1, nc do
-    if b0 == firsts[k] then
-      local plen = lens[k]
-      if n >= plen then
-        local match = true
-        local cp = ptrs[k]
-        for j = 1, plen - 1 do
-          if p[j] ~= cp[j] then
-            match = false
+  for idx = 1, num_comments do
+    if first_byte == firsts[idx] then
+      local prefix_len = lens[idx]
+      if line_len >= prefix_len then
+        local matched = true
+        local prefix_ptr = ptrs[idx]
+        for j = 1, prefix_len - 1 do
+          if line_ptr[j] ~= prefix_ptr[j] then
+            matched = false
             break
           end
         end
-        if match then
+        if matched then
           return true
         end
       end
@@ -318,11 +323,11 @@ end
 
 --- Fetch line as (const uint8_t* ptr, len, from_memline) or (nil, 0, false) on EOF.
 ---@param lnum integer
----@param bptr ffi.cdata*?
-function Scanner:_get_line_ptr(lnum, bptr)
-  if bptr ~= nil then
-    local p, n = buf_reader.get_line(bptr, lnum)
-    return p, n, true
+---@param buf_ptr ffi.cdata*?
+function Scanner:_get_line_ptr(lnum, buf_ptr)
+  if buf_ptr ~= nil then
+    local line_ptr, line_len = buf_reader.get_line(buf_ptr, lnum)
+    return line_ptr, line_len, true
   end
   local line = self._source:get_line(lnum)
   if not line then
@@ -331,38 +336,38 @@ function Scanner:_get_line_ptr(lnum, bptr)
   return cast(u8ptr_t, line), #line, false
 end
 
-local function match_delim(p, n, pos, delim_ffi, delim_len)
-  if pos + delim_len > n then
+local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
+  if pos + delim_len > line_len then
     return false
   end
-  for k = 1, delim_len - 1 do
-    if p[pos + k] ~= delim_ffi[k] then
+  for j = 1, delim_len - 1 do
+    if line_ptr[pos + j] ~= delim_ffi[j] then
       return false
     end
   end
   return true
 end
 
-local function fold_widths(block, slot, skipped, widths, offset, nf)
-  if nf <= 0 then
+local function fold_widths(block, slot, col_offset, widths, widths_offset, field_count)
+  if field_count <= 0 then
     return
   end
-  local max_col = skipped + nf
+  local max_col = col_offset + field_count
   if max_col > block.bmax_cap then
     ensure_bmax(block, max_col)
   end
   if max_col > block.bnc then
     block.bnc = max_col
   end
-  local bmax = block.bmax
+  local col_max = block.bmax
   local is_holder = false
-  for j = 0, nf - 1 do
-    local col0 = skipped + j
-    local w = widths[offset + j]
-    local cur = bmax[col0]
-    if w >= cur then
-      if w > cur then
-        bmax[col0] = w
+  for j = 0, field_count - 1 do
+    local col_idx = col_offset + j
+    local field_width = widths[widths_offset + j]
+    local existing_max = col_max[col_idx]
+    if field_width >= existing_max then
+      if field_width > existing_max then
+        col_max[col_idx] = field_width
       end
       is_holder = true
     end
@@ -372,99 +377,100 @@ local function fold_widths(block, slot, skipped, widths, offset, nf)
   end
 end
 
---- Scan a single physical line into `self._ml_widths` starting at `w_offset`.
-function Scanner:_scan_line_collect(p, n, from_memline, in_quote, w_offset)
+--- Scan a single physical line into `self._ml_widths` starting at `widths_offset`.
+function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, initial_in_quote, widths_offset)
   local cls = self._cls
-  local Q = self._quote_byte
+  local quote_byte = self._quote_byte
   local delim_len = self._delim_len
   local delim_ffi = self._delim_ffi
 
-  local nf = 0
-  local s = 0
+  local field_count = 0
+  local field_start = 0
   local i = 0
-  local hi = false
-  local inq = in_quote
+  local has_non_ascii = false
+  local in_quote = initial_in_quote
   local widths = self._ml_widths
   local cap = self._ml_widths_cap
 
-  while i < n do
-    local k = cls[p[i]]
-    if k ~= 0 then
-      if inq then
-        if k == 2 then
-          if i + 1 < n and p[i + 1] == Q then
+  while i < line_len do
+    local char_class = cls[line_ptr[i]]
+    if char_class ~= CLS_ASCII then
+      if in_quote then
+        if char_class == CLS_QUOTE then
+          if i + 1 < line_len and line_ptr[i + 1] == quote_byte then
             i = i + 1
           else
-            inq = false
+            in_quote = false
           end
-        elseif k == 3 then
-          hi = true
+        elseif char_class == CLS_WIDE then
+          has_non_ascii = true
         end
-      elseif k == 1 then
-        if delim_len == 1 or match_delim(p, n, i, delim_ffi, delim_len) then
-          local idx = w_offset + nf
+      elseif char_class == CLS_DELIM then
+        if delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len) then
+          local idx = widths_offset + field_count
           if idx >= cap then
             widths = self:_ensure_ml_widths(idx + 1)
             cap = self._ml_widths_cap
           end
-          widths[idx] = hi and field_width_ptr(p, s, i, from_memline) or (i - s)
-          nf = nf + 1
+          widths[idx] = has_non_ascii and field_width_ptr(line_ptr, field_start, i, from_memline) or (i - field_start)
+          field_count = field_count + 1
           i = i + delim_len - 1
-          s = i + 1
-          hi = false
+          field_start = i + 1
+          has_non_ascii = false
         end
-      elseif k == 2 then
-        inq = true
+      elseif char_class == CLS_QUOTE then
+        in_quote = true
       else
-        hi = true
+        has_non_ascii = true
       end
     end
     i = i + 1
   end
 
-  local idx = w_offset + nf
+  local idx = widths_offset + field_count
   if idx >= cap then
     widths = self:_ensure_ml_widths(idx + 1)
   end
-  widths[idx] = hi and field_width_ptr(p, s, n, from_memline) or (n - s)
-  nf = nf + 1
-  return nf, inq
+  widths[idx] = has_non_ascii and field_width_ptr(line_ptr, field_start, line_len, from_memline)
+    or (line_len - field_start)
+  field_count = field_count + 1
+  return field_count, in_quote
 end
 
 --- Scan one record starting at `lnum`, committing structure + folding widths into `store`.
 ---@param lnum integer
 ---@param total_lines integer
 ---@param store CsvView.Store
----@param bptr ffi.cdata*?
+---@param buf_ptr ffi.cdata*?
 ---@param on_open_quote_eof? fun(first: integer, last: integer, terminated: boolean)
 ---@return integer end_lnum
-function Scanner:scan_record(lnum, total_lines, store, bptr, on_open_quote_eof)
-  local p, n, from_ml = self:_get_line_ptr(lnum, bptr)
-  if p == nil then
+function Scanner:scan_record(lnum, total_lines, store, buf_ptr, on_open_quote_eof)
+  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+  if line_ptr == nil then
     return lnum
   end
 
-  if self:is_comment_ptr(lnum, p, n) then
+  if self:is_comment_ptr(lnum, line_ptr, line_len) then
     store:commit_structure(lnum, COMMENT, 0, 0, false, 0)
     return lnum
   end
 
-  if n == 0 then
+  if line_len == 0 then
     store:commit_structure(lnum, SINGLE, 0, 0, true, 0)
     return lnum
   end
 
-  local nf0, open_quote = self:_scan_line_collect(p, n, from_ml, false, 0)
+  local first_fields, open_quote = self:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
   if not open_quote then
-    local block, slot = store:commit_structure(lnum, SINGLE, 0, 0, true, nf0)
-    fold_widths(block, slot, 0, self._ml_widths, 0, nf0)
+    local block, slot = store:commit_structure(lnum, SINGLE, 0, 0, true, first_fields)
+    fold_widths(block, slot, 0, self._ml_widths, 0, first_fields)
     return lnum
   end
 
   -- Multiline record
   local counts = self._ml_counts
-  counts[0] = nf0
-  local used = nf0
+  counts[0] = first_fields
+  local widths_used = first_fields
   local current_lnum = lnum
   local limit = math.min(lnum + self._max_lookahead, total_lines)
   local terminated = true
@@ -475,14 +481,14 @@ function Scanner:scan_record(lnum, total_lines, store, bptr, on_open_quote_eof)
       break
     end
     current_lnum = current_lnum + 1
-    local np, nn, nml = self:_get_line_ptr(current_lnum, bptr)
-    if np == nil then
+    local next_ptr, next_len, next_from_memline = self:_get_line_ptr(current_lnum, buf_ptr)
+    if next_ptr == nil then
       terminated = false
       break
     end
-    local nf_k, still_open = self:_scan_line_collect(np, nn, nml, true, used)
-    counts[current_lnum - lnum] = nf_k
-    used = used + nf_k
+    local cont_fields, still_open = self:_scan_line_collect(next_ptr, next_len, next_from_memline, true, widths_used)
+    counts[current_lnum - lnum] = cont_fields
+    widths_used = widths_used + cont_fields
     if not still_open then
       break
     end
@@ -493,23 +499,23 @@ function Scanner:scan_record(lnum, total_lines, store, bptr, on_open_quote_eof)
   end
 
   local widths = self._ml_widths
-  local offset, skipped = 0, 0
-  for cur = lnum, current_lnum do
-    local rel = cur - lnum
-    local nf = counts[rel] or 0
-    counts[rel] = nil
+  local widths_offset, col_offset = 0, 0
+  for cur_lnum = lnum, current_lnum do
+    local rel_offset = cur_lnum - lnum
+    local field_count = counts[rel_offset] or 0
+    counts[rel_offset] = nil
     local kind, aux = SINGLE, 0
     if lnum ~= current_lnum then
-      if rel == 0 then
+      if rel_offset == 0 then
         kind, aux = ML_START, current_lnum - lnum
       else
-        kind, aux = ML_CONT, rel
+        kind, aux = ML_CONT, rel_offset
       end
     end
-    local block, slot = store:commit_structure(cur, kind, aux, skipped, terminated, nf)
-    fold_widths(block, slot, skipped, widths, offset, nf)
-    offset = offset + nf
-    skipped = skipped + math.max(nf - 1, 0)
+    local block, slot = store:commit_structure(cur_lnum, kind, aux, col_offset, terminated, field_count)
+    fold_widths(block, slot, col_offset, widths, widths_offset, field_count)
+    widths_offset = widths_offset + field_count
+    col_offset = col_offset + math.max(field_count - 1, 0)
   end
 
   return current_lnum
@@ -518,33 +524,33 @@ end
 --- Rescan a single stale block to recompute exact `bmax`, `bnc`, and `holders` from its committed structure.
 ---@param block table
 ---@param start_lnum integer 1-based first line number of this block
----@param bptr ffi.cdata*?
-function Scanner:rescan_block_max(block, start_lnum, bptr)
+---@param buf_ptr ffi.cdata*?
+function Scanner:rescan_block_max(block, start_lnum, buf_ptr)
   reset_block_bmax(block)
-  local bn = block.n
-  if bn == 0 or block.all_placeholder then
+  local block_rows = block.n
+  if block_rows == 0 or block.all_placeholder then
     return
   end
   if block.uniform_nf ~= nil then
-    for slot = 0, bn - 1 do
-      local p, n, from_ml = self:_get_line_ptr(start_lnum + slot, bptr)
-      if p ~= nil and n > 0 then
-        local nf = self:_scan_line_collect(p, n, from_ml, false, 0)
-        fold_widths(block, slot, 0, self._ml_widths, 0, nf)
+    for slot = 0, block_rows - 1 do
+      local line_ptr, line_len, from_memline = self:_get_line_ptr(start_lnum + slot, buf_ptr)
+      if line_ptr ~= nil and line_len > 0 then
+        local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
+        fold_widths(block, slot, 0, self._ml_widths, 0, field_count)
       end
     end
     return
   end
 
   local lines = block.lines
-  for slot = 0, bn - 1 do
+  for slot = 0, block_rows - 1 do
     local line = lines[slot]
     local kind = line.kind
     if kind ~= COMMENT and line.nf > 0 and line.flags ~= Store.PLACEHOLDER then
-      local p, n, from_ml = self:_get_line_ptr(start_lnum + slot, bptr)
-      if p ~= nil then
-        local nf = self:_scan_line_collect(p, n, from_ml, kind == ML_CONT, 0)
-        fold_widths(block, slot, line.skipped, self._ml_widths, 0, nf)
+      local line_ptr, line_len, from_memline = self:_get_line_ptr(start_lnum + slot, buf_ptr)
+      if line_ptr ~= nil then
+        local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, kind == ML_CONT, 0)
+        fold_widths(block, slot, line.skipped, self._ml_widths, 0, field_count)
       end
     end
   end
@@ -553,97 +559,111 @@ end
 --- Parse a single physical line on demand into reusable segment array `(offset, end_offset, display_width, is_number)`.
 ---@param lnum integer
 ---@param kind integer Store.COMMENT | SINGLE | ML_START | ML_CONT
----@param bptr ffi.cdata*?
+---@param buf_ptr ffi.cdata*?
 ---@return ffi.cdata* segs
----@return integer nf
-function Scanner:parse_line_segments(lnum, kind, bptr)
+---@return integer field_count
+function Scanner:parse_line_segments(lnum, kind, buf_ptr)
   if kind == COMMENT then
     return self._segs, 0
   end
-  local p, n, from_ml = self:_get_line_ptr(lnum, bptr)
-  if p == nil then
+  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+  if line_ptr == nil then
     return self._segs, 0
   end
-  local inq = kind == ML_CONT
-  if not inq and n == 0 then
+  local in_quote = kind == ML_CONT
+  if not in_quote and line_len == 0 then
     return self._segs, 0
   end
 
   local cls = self._cls
-  local Q = self._quote_byte
+  local quote_byte = self._quote_byte
   local delim_len = self._delim_len
   local delim_ffi = self._delim_ffi
 
   local segs = self._segs
   local seg_cap = self._seg_cap
-  local nf = 0
-  local s = 0
+  local field_count = 0
+  local field_start = 0
   local i = 0
-  local hi = false
+  local has_non_ascii = false
 
-  while i < n do
-    local k = cls[p[i]]
-    if k ~= 0 then
-      if inq then
-        if k == 2 then
-          if i + 1 < n and p[i + 1] == Q then
+  while i < line_len do
+    local char_class = cls[line_ptr[i]]
+    if char_class ~= CLS_ASCII then
+      if in_quote then
+        if char_class == CLS_QUOTE then
+          if i + 1 < line_len and line_ptr[i + 1] == quote_byte then
             i = i + 1
           else
-            inq = false
+            in_quote = false
           end
-        elseif k == 3 then
-          hi = true
+        elseif char_class == CLS_WIDE then
+          has_non_ascii = true
         end
-      elseif k == 1 then
-        if delim_len == 1 or match_delim(p, n, i, delim_ffi, delim_len) then
-          if nf >= seg_cap then
-            segs = self:_ensure_segs(nf + 1)
+      elseif char_class == CLS_DELIM then
+        if delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len) then
+          if field_count >= seg_cap then
+            segs = self:_ensure_segs(field_count + 1)
             seg_cap = self._seg_cap
           end
-          local seg = segs[nf]
-          seg.offset = s
+          local seg = segs[field_count]
+          seg.offset = field_start
           seg.end_offset = i
-          seg.display_width = hi and field_width_ptr(p, s, i, from_ml) or (i - s)
-          seg.is_number = (i > s and p[s] <= 0x39 and is_number_ptr(p, s, i)) and 1 or 0
-          nf = nf + 1
+          seg.display_width = has_non_ascii and field_width_ptr(line_ptr, field_start, i, from_memline)
+            or (i - field_start)
+          seg.is_number = (
+            i > field_start
+            and line_ptr[field_start] <= 0x39
+            and is_number_ptr(line_ptr, field_start, i)
+          )
+              and 1
+            or 0
+          field_count = field_count + 1
           i = i + delim_len - 1
-          s = i + 1
-          hi = false
+          field_start = i + 1
+          has_non_ascii = false
         end
-      elseif k == 2 then
-        inq = true
+      elseif char_class == CLS_QUOTE then
+        in_quote = true
       else
-        hi = true
+        has_non_ascii = true
       end
     end
     i = i + 1
   end
 
-  if nf >= seg_cap then
-    segs = self:_ensure_segs(nf + 1)
+  if field_count >= seg_cap then
+    segs = self:_ensure_segs(field_count + 1)
   end
-  local seg = segs[nf]
-  seg.offset = s
-  seg.end_offset = n
-  seg.display_width = hi and field_width_ptr(p, s, n, from_ml) or (n - s)
-  seg.is_number = (n > s and p[s] <= 0x39 and is_number_ptr(p, s, n)) and 1 or 0
-  nf = nf + 1
-  return segs, nf
+  local seg = segs[field_count]
+  seg.offset = field_start
+  seg.end_offset = line_len
+  seg.display_width = has_non_ascii and field_width_ptr(line_ptr, field_start, line_len, from_memline)
+    or (line_len - field_start)
+  seg.is_number = (
+    line_len > field_start
+    and line_ptr[field_start] <= 0x39
+    and is_number_ptr(line_ptr, field_start, line_len)
+  )
+      and 1
+    or 0
+  field_count = field_count + 1
+  return segs, field_count
 end
 
 --- Parse a single line as SINGLE (used by retain_open_quote_widths) and return widths table.
 ---@param lnum integer
----@param bptr ffi.cdata*?
+---@param buf_ptr ffi.cdata*?
 ---@return integer[]
-function Scanner:scan_single_widths(lnum, bptr)
-  local p, n, from_ml = self:_get_line_ptr(lnum, bptr)
+function Scanner:scan_single_widths(lnum, buf_ptr)
+  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
   local out = {}
-  if p == nil or n == 0 then
+  if line_ptr == nil or line_len == 0 then
     return out
   end
-  local nf = self:_scan_line_collect(p, n, from_ml, false, 0)
+  local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
   local widths = self._ml_widths
-  for i = 0, nf - 1 do
+  for i = 0, field_count - 1 do
     out[i + 1] = widths[i]
   end
   return out

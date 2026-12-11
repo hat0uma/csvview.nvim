@@ -103,12 +103,12 @@ end
 
 --- Reset only if relevant Neovim display-width options changed.
 function M.sync_options()
-  local aw, ip, em = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
-  if aw ~= last_ambiwidth or ip ~= last_isprint or em ~= last_emoji then
+  local ambiwidth, isprint, emoji = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
+  if ambiwidth ~= last_ambiwidth or isprint ~= last_isprint or emoji ~= last_emoji then
     ffi.fill(width_cache, BMP_SIZE, CACHE_EMPTY)
-    last_ambiwidth = aw
-    last_isprint = ip
-    last_emoji = em
+    last_ambiwidth = ambiwidth
+    last_isprint = isprint
+    last_emoji = emoji
   end
 end
 
@@ -116,14 +116,14 @@ end
 --- Sandwiches the codepoint between neutral ASCII bytes (`"a" .. ch .. "a"`) to reject
 --- combining marks that attach to a preceding or following character.
 ---@param codepoint integer BMP codepoint in `[0x80, 0xFFFF]`
----@param p ffi.cdata* const uint8_t*
----@param idx integer byte index in `p`
----@param len integer UTF-8 byte length (2 or 3)
+---@param bytes ffi.cdata* const uint8_t*
+---@param offset integer byte index in `bytes`
+---@param byte_len integer UTF-8 byte length (2 or 3)
 ---@return integer encoded `CACHE_UNSAFE` or `cells + CACHE_WIDTH_BIAS`
-function M.learn(codepoint, p, idx, len)
+function M.learn(codepoint, bytes, offset, byte_len)
   local encoded = CACHE_UNSAFE
   if is_cacheable_bmp(codepoint) then
-    local ch = ffi.string(p + idx, len)
+    local ch = ffi.string(bytes + offset, byte_len)
     local cells = nvim_strwidth(ch)
     if cells > 0 and cells <= MAX_SAFE_CELLS and nvim_strwidth("a" .. ch .. "a") == cells + 2 then
       encoded = cells + CACHE_WIDTH_BIAS
@@ -134,90 +134,90 @@ function M.learn(codepoint, p, idx, len)
 end
 
 --- Tier 2 fallback: exact Neovim display width via `nvim_strwidth` (or `strdisplaywidth` if tabbed).
----@param p ffi.cdata* const uint8_t*
----@param s integer 0-based start offset
----@param e integer 0-based exclusive end offset
----@param from_memline? boolean true if `p` comes from `ml_get_buf` (where `MEMLINE_NUL` encodes NUL)
+---@param bytes ffi.cdata* const uint8_t*
+---@param start_pos integer 0-based start offset
+---@param end_pos integer 0-based exclusive end offset
+---@param from_memline? boolean true if `bytes` comes from `ml_get_buf` (where `MEMLINE_NUL` encodes NUL)
 ---@return integer
-function M.slow_width_ptr(p, s, e, from_memline)
-  local len = e - s
+function M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
+  local len = end_pos - start_pos
   if len <= 0 then
     return 0
   end
   local has_tab = false
-  local eff_len = len
+  local effective_len = len
   local nul_byte = from_memline and MEMLINE_NUL or 0
-  for k = 0, len - 1 do
-    local b = p[s + k]
-    if b == nul_byte then
+  for offset = 0, len - 1 do
+    local byte = bytes[start_pos + offset]
+    if byte == nul_byte then
       -- Truncate at embedded NUL (matches C-string width semantics and avoids Vimscript Blob errors).
-      eff_len = k
+      effective_len = offset
       break
-    elseif b == ASCII_TAB then
+    elseif byte == ASCII_TAB then
       has_tab = true
     end
   end
-  if eff_len <= 0 then
+  if effective_len <= 0 then
     return 0
   end
-  local str = ffi.string(p + s, eff_len)
+  local str = ffi.string(bytes + start_pos, effective_len)
   if has_tab then
-    return strdisplaywidth(str, s)
+    return strdisplaywidth(str, start_pos)
   end
   return nvim_strwidth(str)
 end
 
---- Exact display width of byte slice `[s, e)` of pointer `p`.
----@param p ffi.cdata* const uint8_t*
----@param s integer 0-based start offset
----@param e integer 0-based exclusive end offset
+--- Exact display width of byte slice `[start_pos, end_pos)` of pointer `bytes`.
+---@param bytes ffi.cdata* const uint8_t*
+---@param start_pos integer 0-based start offset
+---@param end_pos integer 0-based exclusive end offset
 ---@param from_memline? boolean
 ---@return integer
-function M.field_width_ptr(p, s, e, from_memline)
-  local w = 0
-  local i = s
-  while i < e do
-    local b = p[i]
-    if b < ASCII_LIMIT then
-      if b < ASCII_PRINT_MIN or b == ASCII_DEL then
-        return M.slow_width_ptr(p, s, e, from_memline)
+function M.field_width_ptr(bytes, start_pos, end_pos, from_memline)
+  local total_width = 0
+  local i = start_pos
+  while i < end_pos do
+    local byte = bytes[i]
+    if byte < ASCII_LIMIT then
+      if byte < ASCII_PRINT_MIN or byte == ASCII_DEL then
+        return M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
       end
-      w = w + 1
+      total_width = total_width + 1
       i = i + 1
     else
-      local codepoint, len = decode_bmp(p, i, e)
+      local codepoint, byte_len = decode_bmp(bytes, i, end_pos)
       if not codepoint then
-        return M.slow_width_ptr(p, s, e, from_memline)
+        return M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
       end
       local cached = width_cache[codepoint]
       if cached == CACHE_EMPTY then
-        cached = M.learn(codepoint, p, i, len)
+        cached = M.learn(codepoint, bytes, i, byte_len)
       end
       if cached == CACHE_UNSAFE then
-        return M.slow_width_ptr(p, s, e, from_memline)
+        return M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
       end
-      w = w + cached - CACHE_WIDTH_BIAS
-      i = i + len
+      total_width = total_width + cached - CACHE_WIDTH_BIAS
+      i = i + byte_len
     end
   end
-  return w
+  return total_width
 end
 
 --- Pre-learn any unknown BMP codepoints in a line buffer (called on main thread before parallel worker threads).
----@param p ffi.cdata* const uint8_t*
----@param n integer
-function M.prewarm_ptr(p, n)
+---@param bytes ffi.cdata* const uint8_t*
+---@param line_len integer
+function M.prewarm_ptr(bytes, line_len)
   local i = 0
-  while i < n do
-    if p[i] < ASCII_LIMIT then
+  while i < line_len do
+    if bytes[i] < ASCII_LIMIT then
       i = i + 1
     else
-      local codepoint, len = decode_bmp(p, i, n)
+      local codepoint, byte_len = decode_bmp(bytes, i, line_len)
       if codepoint then
         if width_cache[codepoint] == CACHE_EMPTY then
-          M.learn(codepoint, p, i, len)
+          M.learn(codepoint, bytes, i, byte_len)
         end
-        i = i + len
+        i = i + byte_len
       else
         i = i + 1
       end

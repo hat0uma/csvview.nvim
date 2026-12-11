@@ -32,10 +32,10 @@ local SEM_MAX_COUNT = 0x7FFFFFFF
 ---@field package _closed boolean
 ---@field package _uv_sem? uv.luv_sem_t
 ---@field package _win_handle? ffi.cdata*
----@field package _rfd? integer
----@field package _wfd? integer
----@field package _pfd? ffi.cdata*
----@field package _tok? ffi.cdata*
+---@field package _read_fd? integer
+---@field package _write_fd? integer
+---@field package _pollfd? ffi.cdata*
+---@field package _token_buf? ffi.cdata*
 local Semaphore = {}
 Semaphore.__index = Semaphore
 
@@ -48,7 +48,7 @@ local M = {
 }
 
 ---@type CsvView.Semaphore.Win32Kernel32?
-local k32 = nil
+local kernel32 = nil
 
 ---@type table<CsvView.Semaphore.Backend, boolean>
 local supported_backends = {
@@ -57,15 +57,15 @@ local supported_backends = {
   posix = false,
 }
 
----@param fn fun(fd: integer, buf: ffi.cdata*, count: integer): integer
+---@param io_fn fun(fd: integer, buf: ffi.cdata*, count: integer): integer
 ---@param fd integer
 ---@param buf ffi.cdata*
 ---@return integer
-local function retry_io(fn, fd, buf)
+local function retry_io(io_fn, fd, buf)
   while true do
-    local r = fn(fd, buf, 1)
-    if r >= 0 or ffi.errno() ~= EINTR then
-      return r
+    local res = io_fn(fd, buf, 1)
+    if res >= 0 or ffi.errno() ~= EINTR then
+      return res
     end
   end
 end
@@ -103,7 +103,7 @@ local function init_win32_backend()
   if not sym_ok then
     return false
   end
-  k32 = win_lib
+  kernel32 = win_lib
   return true
 end
 
@@ -173,44 +173,44 @@ local function uv_worker_factory(_)
 end
 
 --- Upvalue-free worker factory for the Win32 `CreateSemaphoreA` fallback (Neovim 0.10.x on Windows).
----@param ffi_t table
+---@param worker_ffi table
 ---@return fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle
-local function win32_worker_factory(ffi_t)
+local function win32_worker_factory(worker_ffi)
   pcall(
-    ffi_t.cdef,
+    worker_ffi.cdef,
     [[
       int ReleaseSemaphore(void *h, long release_count, long *prev_count);
       uint32_t WaitForSingleObject(void *h, uint32_t ms);
     ]]
   )
-  local k32_t = ffi_t.load("kernel32") --[[@as CsvView.Semaphore.Win32Kernel32]]
-  local ptr_size = ffi_t.sizeof("void *")
-  local mt = {
+  local worker_kernel32 = worker_ffi.load("kernel32") --[[@as CsvView.Semaphore.Win32Kernel32]]
+  local ptr_size = worker_ffi.sizeof("void *")
+  local handle_mt = {
     __index = {
       wait = function(self)
-        k32_t.WaitForSingleObject(self._h, 0xFFFFFFFF)
+        worker_kernel32.WaitForSingleObject(self._handle, 0xFFFFFFFF)
       end,
       post = function(self)
-        k32_t.ReleaseSemaphore(self._h, 1, nil)
+        worker_kernel32.ReleaseSemaphore(self._handle, 1, nil)
       end,
       trywait = function(self)
-        return k32_t.WaitForSingleObject(self._h, 0) == 0
+        return worker_kernel32.WaitForSingleObject(self._handle, 0) == 0
       end,
     },
   }
   return function(handle)
-    local box = ffi_t.new("void *[1]")
-    ffi_t.copy(box, handle --[[@as string]], ptr_size)
-    return setmetatable({ _h = box[0] }, mt)
+    local box = worker_ffi.new("void *[1]")
+    worker_ffi.copy(box, handle --[[@as string]], ptr_size)
+    return setmetatable({ _handle = box[0] }, handle_mt)
   end
 end
 
 --- Upvalue-free worker factory for the POSIX `pipe` fallback (Neovim 0.10.x on Linux/macOS).
----@param ffi_t table
+---@param worker_ffi table
 ---@return fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle
-local function posix_worker_factory(ffi_t)
+local function posix_worker_factory(worker_ffi)
   pcall(
-    ffi_t.cdef,
+    worker_ffi.cdef,
     [[
       ssize_t read(int fd, void *buf, size_t count);
       ssize_t write(int fd, const void *buf, size_t count);
@@ -222,31 +222,31 @@ local function posix_worker_factory(ffi_t)
       int poll(struct csvview_sem_pollfd *fds, unsigned int nfds, int timeout);
     ]]
   )
-  local C_t = ffi_t.C
-  local tok = ffi_t.new("uint8_t[1]", 1)
-  local pfd = ffi_t.new("struct csvview_sem_pollfd[1]")
-  local mt = {
+  local worker_C = worker_ffi.C
+  local token_buf = worker_ffi.new("uint8_t[1]", 1)
+  local pollfd = worker_ffi.new("struct csvview_sem_pollfd[1]")
+  local handle_mt = {
     __index = {
       wait = function(self)
         repeat
-          local r = C_t.read(self._rfd, tok, 1)
-        until r >= 0 or ffi_t.errno() ~= 4
+          local res = worker_C.read(self._read_fd, token_buf, 1)
+        until res >= 0 or worker_ffi.errno() ~= 4
       end,
       post = function(self)
-        tok[0] = 1
+        token_buf[0] = 1
         repeat
-          local r = C_t.write(self._wfd, tok, 1)
-        until r >= 0 or ffi_t.errno() ~= 4
+          local res = worker_C.write(self._write_fd, token_buf, 1)
+        until res >= 0 or worker_ffi.errno() ~= 4
       end,
       trywait = function(self)
-        pfd[0].fd = self._rfd
-        pfd[0].events = 1
-        pfd[0].revents = 0
-        local r = C_t.poll(pfd, 1, 0)
-        if r > 0 and pfd[0].revents ~= 0 then
+        pollfd[0].fd = self._read_fd
+        pollfd[0].events = 1
+        pollfd[0].revents = 0
+        local poll_res = worker_C.poll(pollfd, 1, 0)
+        if poll_res > 0 and pollfd[0].revents ~= 0 then
           repeat
-            local rd = C_t.read(self._rfd, tok, 1)
-          until rd >= 0 or ffi_t.errno() ~= 4
+            local read_res = worker_C.read(self._read_fd, token_buf, 1)
+          until read_res >= 0 or worker_ffi.errno() ~= 4
           return true
         end
         return false
@@ -254,23 +254,23 @@ local function posix_worker_factory(ffi_t)
     },
   }
   return function(handle)
-    local fds = ffi_t.new("int32_t[2]")
-    ffi_t.copy(fds, handle --[[@as string]], 8)
-    return setmetatable({ _rfd = fds[0], _wfd = fds[1] }, mt)
+    local fds = worker_ffi.new("int32_t[2]")
+    worker_ffi.copy(fds, handle --[[@as string]], 8)
+    return setmetatable({ _read_fd = fds[0], _write_fd = fds[1] }, handle_mt)
   end
 end
 
 --- Return dumped bytecode for the worker-thread attach factory matching `backend`.
---- Inside a worker thread, `loadstring(bc)()(ffi_t)` yields `attach(handle) -> WorkerHandle`.
+--- Inside a worker thread, `loadstring(bc)()(worker_ffi)` yields `attach(handle) -> WorkerHandle`.
 ---@param backend? CsvView.Semaphore.Backend Defaults to `M.backend`
 ---@return string?
 function M.worker_factory_bc(backend)
-  local b = backend or M.backend
-  if b == "uv" then
+  local selected = backend or M.backend
+  if selected == "uv" then
     return string.dump(uv_worker_factory)
-  elseif b == "win32" then
+  elseif selected == "win32" then
     return string.dump(win32_worker_factory)
-  elseif b == "posix" then
+  elseif selected == "posix" then
     return string.dump(posix_worker_factory)
   end
   return nil
@@ -291,40 +291,40 @@ function M.new(initial, opts)
   end
 
   if backend == "uv" then
-    local ok, s = pcall(uv.new_sem, count)
-    if not ok or not s then
+    local ok, uv_sem = pcall(uv.new_sem, count)
+    if not ok or not uv_sem then
       return nil
     end
     ---@type CsvView.Semaphore
     return setmetatable({
       _backend = "uv",
       _closed = false,
-      _uv_sem = s,
+      _uv_sem = uv_sem,
     }, Semaphore)
   elseif backend == "win32" then
-    local win_k32 = k32 --[[@as CsvView.Semaphore.Win32Kernel32]]
-    local h = win_k32.CreateSemaphoreA(nil, count, SEM_MAX_COUNT, nil)
-    if h == nil then
+    local win_kernel32 = kernel32 --[[@as CsvView.Semaphore.Win32Kernel32]]
+    local handle = win_kernel32.CreateSemaphoreA(nil, count, SEM_MAX_COUNT, nil)
+    if handle == nil then
       return nil
     end
     ---@type CsvView.Semaphore
     return setmetatable({
       _backend = "win32",
       _closed = false,
-      _win_handle = h,
+      _win_handle = handle,
     }, Semaphore)
   else
     local fds = ffi.new("int[2]")
     if C.pipe(fds) ~= 0 then
       return nil
     end
-    local tok = ffi.new("uint8_t[1]", 1)
-    local pfd = ffi.new("struct csvview_sem_pollfd[1]")
-    pfd[0].fd = fds[0]
-    pfd[0].events = POLLIN
-    pfd[0].revents = 0
+    local token_buf = ffi.new("uint8_t[1]", 1)
+    local pollfd = ffi.new("struct csvview_sem_pollfd[1]")
+    pollfd[0].fd = fds[0]
+    pollfd[0].events = POLLIN
+    pollfd[0].revents = 0
     for _ = 1, count do
-      if retry_io(C.write, fds[1], tok) <= 0 then
+      if retry_io(C.write, fds[1], token_buf) <= 0 then
         C.close(fds[0])
         C.close(fds[1])
         return nil
@@ -334,10 +334,10 @@ function M.new(initial, opts)
     return setmetatable({
       _backend = "posix",
       _closed = false,
-      _rfd = fds[0],
-      _wfd = fds[1],
-      _pfd = pfd,
-      _tok = tok,
+      _read_fd = fds[0],
+      _write_fd = fds[1],
+      _pollfd = pollfd,
+      _token_buf = token_buf,
     }, Semaphore)
   end
 end
@@ -350,52 +350,52 @@ end
 
 --- Increment the semaphore count and wake one blocked waiter (release barrier).
 function Semaphore:post()
-  local b = self._backend
-  if b == "uv" then
-    local s = self._uv_sem --[[@as uv.luv_sem_t]]
-    s:post()
-  elseif b == "win32" then
-    local win_k32 = k32 --[[@as CsvView.Semaphore.Win32Kernel32]]
-    win_k32.ReleaseSemaphore(self._win_handle --[[@as ffi.cdata*]], 1, nil)
+  local backend = self._backend
+  if backend == "uv" then
+    local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
+    uv_sem:post()
+  elseif backend == "win32" then
+    local win_kernel32 = kernel32 --[[@as CsvView.Semaphore.Win32Kernel32]]
+    win_kernel32.ReleaseSemaphore(self._win_handle --[[@as ffi.cdata*]], 1, nil)
   else
-    local tok = self._tok --[[@as ffi.cdata*]]
-    tok[0] = 1
-    retry_io(C.write, self._wfd --[[@as integer]], tok)
+    local token_buf = self._token_buf --[[@as ffi.cdata*]]
+    token_buf[0] = 1
+    retry_io(C.write, self._write_fd --[[@as integer]], token_buf)
   end
 end
 
 --- Decrement the semaphore count, blocking while zero (acquire barrier).
 function Semaphore:wait()
-  local b = self._backend
-  if b == "uv" then
-    local s = self._uv_sem --[[@as uv.luv_sem_t]]
-    s:wait()
-  elseif b == "win32" then
-    local win_k32 = k32 --[[@as CsvView.Semaphore.Win32Kernel32]]
-    win_k32.WaitForSingleObject(self._win_handle --[[@as ffi.cdata*]], INFINITE)
+  local backend = self._backend
+  if backend == "uv" then
+    local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
+    uv_sem:wait()
+  elseif backend == "win32" then
+    local win_kernel32 = kernel32 --[[@as CsvView.Semaphore.Win32Kernel32]]
+    win_kernel32.WaitForSingleObject(self._win_handle --[[@as ffi.cdata*]], INFINITE)
   else
-    local tok = self._tok --[[@as ffi.cdata*]]
-    retry_io(C.read, self._rfd --[[@as integer]], tok)
+    local token_buf = self._token_buf --[[@as ffi.cdata*]]
+    retry_io(C.read, self._read_fd --[[@as integer]], token_buf)
   end
 end
 
 --- Attempt to decrement the semaphore without blocking (acquire barrier when `true`).
 ---@return boolean acquired
 function Semaphore:trywait()
-  local b = self._backend
-  if b == "uv" then
-    local s = self._uv_sem --[[@as uv.luv_sem_t]]
-    return s:trywait()
-  elseif b == "win32" then
-    local win_k32 = k32 --[[@as CsvView.Semaphore.Win32Kernel32]]
-    return win_k32.WaitForSingleObject(self._win_handle --[[@as ffi.cdata*]], 0) == WAIT_OBJECT_0
+  local backend = self._backend
+  if backend == "uv" then
+    local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
+    return uv_sem:trywait()
+  elseif backend == "win32" then
+    local win_kernel32 = kernel32 --[[@as CsvView.Semaphore.Win32Kernel32]]
+    return win_kernel32.WaitForSingleObject(self._win_handle --[[@as ffi.cdata*]], 0) == WAIT_OBJECT_0
   else
-    local pfd = self._pfd --[[@as ffi.cdata*]]
-    pfd[0].revents = 0
-    local r = C.poll(pfd, 1, 0)
-    if r > 0 and pfd[0].revents ~= 0 then
-      local tok = self._tok --[[@as ffi.cdata*]]
-      retry_io(C.read, self._rfd --[[@as integer]], tok)
+    local pollfd = self._pollfd --[[@as ffi.cdata*]]
+    pollfd[0].revents = 0
+    local poll_res = C.poll(pollfd, 1, 0)
+    if poll_res > 0 and pollfd[0].revents ~= 0 then
+      local token_buf = self._token_buf --[[@as ffi.cdata*]]
+      retry_io(C.read, self._read_fd --[[@as integer]], token_buf)
       return true
     end
     return false
@@ -405,17 +405,17 @@ end
 --- Export an opaque handle value that can be passed directly as a `vim.uv.new_thread` argument.
 ---@return CsvView.Semaphore.Handle
 function Semaphore:export()
-  local b = self._backend
-  if b == "uv" then
+  local backend = self._backend
+  if backend == "uv" then
     return self._uv_sem --[[@as uv.luv_sem_t]]
-  elseif b == "win32" then
+  elseif backend == "win32" then
     local box = ffi.new("void *[1]")
     box[0] = self._win_handle
     return ffi.string(box, ffi.sizeof("void *"))
   else
     local fds = ffi.new("int32_t[2]")
-    fds[0] = self._rfd --[[@as integer]]
-    fds[1] = self._wfd --[[@as integer]]
+    fds[0] = self._read_fd --[[@as integer]]
+    fds[1] = self._write_fd --[[@as integer]]
     return ffi.string(fds, 8)
   end
 end
@@ -426,20 +426,20 @@ function Semaphore:close()
     return
   end
   self._closed = true
-  local b = self._backend
-  if b == "win32" then
-    if k32 and self._win_handle ~= nil then
-      k32.CloseHandle(self._win_handle)
+  local backend = self._backend
+  if backend == "win32" then
+    if kernel32 and self._win_handle ~= nil then
+      kernel32.CloseHandle(self._win_handle)
       self._win_handle = nil
     end
-  elseif b == "posix" then
-    if self._rfd ~= nil then
-      C.close(self._rfd)
-      self._rfd = nil
+  elseif backend == "posix" then
+    if self._read_fd ~= nil then
+      C.close(self._read_fd)
+      self._read_fd = nil
     end
-    if self._wfd ~= nil then
-      C.close(self._wfd)
-      self._wfd = nil
+    if self._write_fd ~= nil then
+      C.close(self._write_fd)
+      self._write_fd = nil
     end
   end
 end
