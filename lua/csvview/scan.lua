@@ -138,6 +138,16 @@ end
 
 M.is_number_ptr = is_number_ptr
 
+---@class CsvView.Scanner.ParallelConfig
+---@field bufnr integer
+---@field delim_byte integer
+---@field quote_byte integer
+---@field max_lookahead integer
+---@field comment_lines integer
+---@field comment_prefixes string[]
+---@field is_buffer_source boolean
+---@field expected_ncols integer
+
 ---@class CsvView.Scanner
 ---@field _bufnr integer
 ---@field _parser CsvView.Parser
@@ -158,7 +168,7 @@ M.is_number_ptr = is_number_ptr
 ---@field _ncomments integer
 ---@field _has_empty_comment boolean
 ---@field _max_lookahead integer
----@field _expected_ncols? integer
+---@field _parallel_cfg? CsvView.Scanner.ParallelConfig|false
 ---@field _seg_cap integer
 ---@field _segs ffi.cdata*
 ---@field _ml_widths ffi.cdata*
@@ -245,7 +255,57 @@ function M.new(opts, parser, bufnr)
     _ml_widths = ffi.new("uint32_t[?]", 256),
     _ml_widths_cap = 256,
     _ml_counts = {},
+    _parallel_cfg = nil,
   }, Scanner)
+end
+
+--- Return immutable dialect/buffer metadata needed by the parallel scanner, or `nil` if
+--- this scanner's dialect cannot be handled by the parallel single-byte worker path.
+---@return CsvView.Scanner.ParallelConfig?
+function Scanner:parallel_config()
+  local cached = self._parallel_cfg
+  if cached ~= nil then
+    return cached or nil
+  end
+  if
+    self._delim_len ~= 1
+    or self._quote_byte == 0
+    or self._delim_first == 0
+    or self._custom_is_comment
+    or self._has_empty_comment
+  then
+    self._parallel_cfg = false
+    return nil
+  end
+  ---@type CsvView.Scanner.ParallelConfig
+  local cfg = {
+    bufnr = self._bufnr,
+    delim_byte = self._delim_first,
+    quote_byte = self._quote_byte,
+    max_lookahead = self._max_lookahead,
+    comment_lines = self._comment_lines or 0,
+    comment_prefixes = self._comment_prefixes,
+    is_buffer_source = self._is_buffer_source,
+    expected_ncols = 0,
+  }
+  self._parallel_cfg = cfg
+  return cfg
+end
+
+--- Scan one physical line's exact display widths into the scanner's scratch buffer.
+--- Returns `(widths, field_count)`, or `(nil, 0)` if the line cannot be read.
+---@param lnum integer 1-based line number
+---@param in_quote boolean Whether the line starts inside a quoted multiline field
+---@param buf_ptr ffi.cdata*?
+---@return ffi.cdata*? widths
+---@return integer field_count
+function Scanner:scan_line_widths(lnum, in_quote, buf_ptr)
+  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+  if line_ptr == nil then
+    return nil, 0
+  end
+  local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, 0)
+  return self._ml_widths, field_count
 end
 
 function Scanner:_ensure_segs(need)

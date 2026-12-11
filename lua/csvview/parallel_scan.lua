@@ -1,3 +1,4 @@
+local ScanReconciler = require("csvview.scan_reconciler")
 local ScanWorker = require("csvview.scan_worker")
 local Store = require("csvview.store")
 local WorkerPool = require("csvview.worker_pool")
@@ -7,12 +8,6 @@ local width_mod = require("csvview.width")
 
 local C = ffi.C
 local CAP = Store.CAP
-local COMMENT, SINGLE, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_CONT
-local PLACEHOLDER = Store.PLACEHOLDER
-local ensure_bmax = Store.ensure_bmax
-local fold_widths = Store.fold_widths
-local materialize_block = Store.materialize_block
-local reset_block_bmax = Store.reset_block_bmax
 local ptr_to_u64 = WorkerPool.ptr_to_u64
 local uv = vim.uv
 
@@ -37,14 +32,6 @@ pcall(
 ---@class CsvView.ParallelScan.SlotBuffers
 ---@field data ffi.cdata*? uint8_t* packed NUL-terminated line buffer
 ---@field cap integer allocated byte capacity of `data`
-
----@class CsvView.ParallelScan.ReconcileState
----@field spec_inq table<integer, integer> 0-based bidx -> speculated start quote state (0 or 1)
----@field end_inq table<integer, integer> 0-based bidx -> ending quote state (0 or 1)
----@field prefix_rows table<integer, integer> 0-based bidx -> number of leading lines belonging to open quote
----@field suffix_start table<integer, integer> 0-based bidx -> first row index of trailing cross-block record
----@field force_repair table<integer, boolean> 0-based bidx -> true if block must be scanned on main thread
----@field slow_rows table<integer, integer[]> 0-based bidx -> 0-based row slots requiring main-thread width scan
 
 local M = {
   available = WorkerPool.available,
@@ -173,15 +160,14 @@ local function ensure_slot_data_cap(slot, need)
   return typed
 end
 
----@param scanner CsvView.Scanner
+---@param prefixes string[]
 ---@return ffi.cdata*? buf
 ---@return integer num_comments `-1` on allocation failure
-local function pack_comment_prefixes(scanner)
-  local num_comments = scanner._ncomments
+local function pack_comment_prefixes(prefixes)
+  local num_comments = #prefixes
   if num_comments == 0 then
     return nil, 0
   end
-  local prefixes = scanner._comment_prefixes
   local total_bytes = 0
   for idx = 1, num_comments do
     total_bytes = total_bytes + 2 + #prefixes[idx]
@@ -206,10 +192,11 @@ end
 
 --- Infer the typical logical column count from the first non-comment, non-empty record.
 ---@param scanner CsvView.Scanner
+---@param cfg CsvView.Scanner.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
 ---@param total_lines integer
 ---@return integer
-local function infer_expected_ncols(scanner, buf_ptr, total_lines)
+local function infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
   local limit = math.min(64, total_lines)
   local lnum = 1
   while lnum <= limit do
@@ -221,7 +208,7 @@ local function infer_expected_ncols(scanner, buf_ptr, total_lines)
       local field_count, in_quote = scanner:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
       local total_cols = field_count
       local depth = 0
-      local max_lookahead = scanner._max_lookahead
+      local max_lookahead = cfg.max_lookahead
       while in_quote and depth < max_lookahead and lnum < total_lines do
         lnum = lnum + 1
         depth = depth + 1
@@ -242,10 +229,11 @@ end
 
 --- Pre-warm the BMP width table on the first slice (up to 256 lines) and learn expected column count.
 ---@param scanner CsvView.Scanner
+---@param cfg CsvView.Scanner.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
 ---@param nrows integer
 ---@param total_lines integer
-local function prewarm_first_slice(scanner, buf_ptr, nrows, total_lines)
+local function prewarm_first_slice(scanner, cfg, buf_ptr, nrows, total_lines)
   local prewarm_rows = math.min(256, nrows)
   if buf_ptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
     for row = 0, prewarm_rows - 1 do
@@ -256,7 +244,7 @@ local function prewarm_first_slice(scanner, buf_ptr, nrows, total_lines)
       end
     end
   else
-    local pre_lines = vim.api.nvim_buf_get_lines(scanner._bufnr, 0, prewarm_rows, false)
+    local pre_lines = vim.api.nvim_buf_get_lines(cfg.bufnr, 0, prewarm_rows, false)
     for row = 1, #pre_lines do
       local line_str = pre_lines[row]
       if #line_str > 0 then
@@ -264,13 +252,13 @@ local function prewarm_first_slice(scanner, buf_ptr, nrows, total_lines)
       end
     end
   end
-  scanner._expected_ncols = infer_expected_ncols(scanner, buf_ptr, total_lines)
+  cfg.expected_ncols = infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
 end
 
 --- Pack one block of up to `Store.CAP` lines into `slot`'s shared line buffer and populate job inputs.
 --- Returns `false` if the block could not be packed (OOM or embedded NUL in Lua string) and must be repaired.
 ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
----@param scanner CsvView.Scanner
+---@param cfg CsvView.Scanner.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
 ---@param start_lnum integer
 ---@param nrows integer
@@ -281,7 +269,7 @@ end
 ---@return boolean packed
 local function prepare_block_job(
   slot,
-  scanner,
+  cfg,
   buf_ptr,
   start_lnum,
   nrows,
@@ -321,7 +309,7 @@ local function prepare_block_job(
       used = need
     end
   else
-    local chunk = vim.api.nvim_buf_get_lines(scanner._bufnr, block_start - 1, block_start - 1 + block_rows, false)
+    local chunk = vim.api.nvim_buf_get_lines(cfg.bufnr, block_start - 1, block_start - 1 + block_rows, false)
     for row = 1, block_rows do
       local line_str = chunk[row] or ""
       local line_len = #line_str
@@ -347,22 +335,22 @@ local function prepare_block_job(
   local job = slot.job
   job.nrows = block_rows
   job.start_lnum = block_start
-  job.comment_lines = scanner._comment_lines or 0
+  job.comment_lines = cfg.comment_lines
   job.comment_ptr = comment_buf_addr
   job.ncomments = num_comments
   job.block_idx = block_idx
-  job.max_lookahead = scanner._max_lookahead
+  job.max_lookahead = cfg.max_lookahead
   job.expected_ncols = expected_ncols
-  job.delim = scanner._delim_first
-  job.quote = scanner._quote_byte
+  job.delim = cfg.delim_byte
+  job.quote = cfg.quote_byte
   return true
 end
 
---- Commit a completed worker block directly into `store.blocks` and record metadata for boundary reconciliation.
+--- Commit a completed worker block into `store` and record boundary metadata in `state`.
 ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
 ---@param store CsvView.Store
 ---@param first_block_idx integer 1-based Store block index of `block_idx = 0`
----@param state CsvView.ParallelScan.ReconcileState
+---@param state CsvView.ScanReconciler.State
 local function harvest_block(slot, store, first_block_idx, state)
   local job = slot.job
   local block_idx = job.block_idx
@@ -375,62 +363,26 @@ local function harvest_block(slot, store, first_block_idx, state)
     return
   end
 
-  local block = store.blocks[first_block_idx + block_idx]
+  local store_block_idx = first_block_idx + block_idx
   local max_cols = job.nc
-  if max_cols > 0 then
-    ensure_bmax(block, max_cols)
-    local bmax_src = ffi.cast("const int32_t *", ffi.cast("uintptr_t", job.bmax_ptr))
-    ffi.copy(block.bmax, bmax_src, max_cols * 4)
-  end
-  block.bnc = max_cols
-  ffi.copy(block.holders, job.holders, 128)
-  block.stale = false
-  block.all_placeholder = false
+  local col_max_src = max_cols > 0 and ffi.cast("const int32_t *", ffi.cast("uintptr_t", job.bmax_ptr)) or nil
 
   if job.uniform ~= 0 then
-    block.uniform_nf = job.uniform_nf
-    block.lines = nil
-    block.ncont = 0
-    block.ncomment = 0
+    store:commit_uniform_block(store_block_idx, job.uniform_nf, col_max_src, max_cols, job.holders)
   else
-    block.uniform_nf = nil
-    local lines = materialize_block(block)
-    local prefix_rows, suffix_start = job.prefix_rows, job.suffix_start
-    local nf_arr, aux_arr, skipped_arr, kind_arr, flags_arr = job.nf, job.aux, job.skipped, job.kind, job.flags
-    local block_rows = block.n
-    local ncont = 0
-    local ncomment = 0
-    for row = prefix_rows, suffix_start - 1 do
-      local row_kind = kind_arr[row]
-      local line_entry = lines[row]
-      line_entry.nf = nf_arr[row]
-      line_entry.aux = aux_arr[row]
-      line_entry.skipped = skipped_arr[row]
-      line_entry.kind = row_kind
-      line_entry.flags = flags_arr[row]
-      if row_kind == ML_CONT then
-        ncont = ncont + 1
-      elseif row_kind == COMMENT then
-        ncomment = ncomment + 1
-      end
-    end
-    for row = 0, prefix_rows - 1 do
-      local line_entry = lines[row]
-      line_entry.nf, line_entry.aux, line_entry.skipped, line_entry.kind, line_entry.flags =
-        0, 0, 0, SINGLE, PLACEHOLDER
-    end
-    for row = suffix_start, block_rows - 1 do
-      local line_entry = lines[row]
-      line_entry.nf, line_entry.aux, line_entry.skipped, line_entry.kind, line_entry.flags =
-        0, 0, 0, SINGLE, PLACEHOLDER
-    end
-    block.ncont = ncont
-    block.ncomment = ncomment
-    if ncont > 0 or ncomment > 0 then
-      store.ncont = store.ncont + ncont
-      store.ncomment = store.ncomment + ncomment
-      store:_dirty(first_block_idx + block_idx)
-    end
+    store:commit_block_rows(
+      store_block_idx,
+      job.prefix_rows,
+      job.suffix_start,
+      job.nf,
+      job.aux,
+      job.skipped,
+      job.kind,
+      job.flags,
+      col_max_src,
+      max_cols,
+      job.holders
+    )
   end
 
   local slow_count = job.slow_count
@@ -444,161 +396,8 @@ local function harvest_block(slot, store, first_block_idx, state)
   end
 end
 
---- Reset a mis-speculated worker block back to untouched placeholders before re-parsing on the main thread.
----@param store CsvView.Store
----@param store_block_idx integer 1-based block index in `store.blocks`
-local function reset_speculated_block(store, store_block_idx)
-  local block = store.blocks[store_block_idx]
-  if block.ncont > 0 or block.ncomment > 0 then
-    store.ncont = store.ncont - block.ncont
-    store.ncomment = store.ncomment - block.ncomment
-    block.ncont = 0
-    block.ncomment = 0
-    store:_dirty(store_block_idx)
-  end
-  block.lines = nil
-  block.uniform_nf = nil
-  block.all_placeholder = true
-  reset_block_bmax(block)
-end
-
---- Compute exact display widths on the main thread for rows flagged in `slow_rows` and fold into `block.bmax`.
----@param scanner CsvView.Scanner
----@param block table
----@param block_start integer 1-based first line number of `block`
----@param rows integer[]? 0-based row indices within `block`
----@param buf_ptr ffi.cdata*?
-local function fold_slow_rows(scanner, block, block_start, rows, buf_ptr)
-  if not rows then
-    return
-  end
-  local lines = block.lines
-  for idx = 1, #rows do
-    local slot = rows[idx]
-    local kind, col_offset
-    if block.uniform_nf ~= nil then
-      kind, col_offset = SINGLE, 0
-    else
-      local line = lines[slot]
-      kind, col_offset = line.kind, line.skipped
-    end
-    local line_ptr, line_len, from_memline = scanner:_get_line_ptr(block_start + slot, buf_ptr)
-    if line_ptr ~= nil then
-      local field_count = scanner:_scan_line_collect(line_ptr, line_len, from_memline, kind == ML_CONT, 0)
-      fold_widths(block, slot, col_offset, scanner._ml_widths, 0, field_count)
-    end
-  end
-end
-
---- Scan `[from_lnum, to_lnum]` sequentially via `Scanner:scan_record` and return the final committed line number.
----@param scanner CsvView.Scanner
----@param store CsvView.Store
----@param buf_ptr ffi.cdata*?
----@param from_lnum integer
----@param to_lnum integer
----@param total_lines integer
----@return integer last_lnum
-local function repair_lines(scanner, store, buf_ptr, from_lnum, to_lnum, total_lines)
-  local cur_lnum = from_lnum
-  while cur_lnum <= to_lnum do
-    cur_lnum = scanner:scan_record(cur_lnum, total_lines, store, buf_ptr) + 1
-  end
-  return cur_lnum - 1
-end
-
---- Reconcile speculative block boundaries in file order, stitching cross-block multiline records,
---- recovering from mis-speculations or `max_lookahead` truncations, and resolving `slow_rows`.
----@param scanner CsvView.Scanner
----@param store CsvView.Store
----@param buf_ptr ffi.cdata*?
----@param first_block_idx integer 1-based Store block index of `block_idx = 0`
----@param start_lnum integer
----@param nrows integer
----@param num_blocks integer
----@param total_lines integer
----@param state CsvView.ParallelScan.ReconcileState
----@return integer scanned_lines
----@return boolean mostly_missed
-local function reconcile_boundaries(
-  scanner,
-  store,
-  buf_ptr,
-  first_block_idx,
-  start_lnum,
-  nrows,
-  num_blocks,
-  total_lines,
-  state
-)
-  local blocks = store.blocks
-  local slice_end = start_lnum + nrows - 1
-  local repaired_end = start_lnum - 1
-  local prev_open_start = nil ---@type integer?
-  local misses = 0
-
-  for block_idx = 0, num_blocks - 1 do
-    local store_block_idx = first_block_idx + block_idx
-    local block = blocks[store_block_idx]
-    local block_start = start_lnum + block_idx * CAP
-    local block_end = math.min(slice_end, block_start + CAP - 1)
-    local need_open = prev_open_start ~= nil
-    local guessed_open = state.spec_inq[block_idx] == 1
-    local next_open = state.end_inq[block_idx] == 1 and (block_start + state.suffix_start[block_idx]) or nil
-
-    if state.force_repair[block_idx] then
-      misses = misses + 1
-      local from = prev_open_start or math.max(block_start, repaired_end + 1)
-      repaired_end = repair_lines(scanner, store, buf_ptr, from, block_end, total_lines)
-      prev_open_start = nil
-    elseif repaired_end >= block_start then
-      -- An earlier repaired multiline record spilled into this block.
-      if guessed_open and block_start + state.prefix_rows[block_idx] - 1 == repaired_end then
-        fold_slow_rows(scanner, block, block_start, state.slow_rows[block_idx], buf_ptr)
-        prev_open_start = next_open
-      else
-        misses = misses + 1
-        repaired_end = repair_lines(scanner, store, buf_ptr, repaired_end + 1, block_end, total_lines)
-        block.stale = true
-        prev_open_start = nil
-      end
-    elseif need_open ~= guessed_open then
-      misses = misses + 1
-      reset_speculated_block(store, store_block_idx)
-      repaired_end = repair_lines(scanner, store, buf_ptr, prev_open_start or block_start, block_end, total_lines)
-      prev_open_start = nil
-    elseif prev_open_start ~= nil then
-      -- Speculation hit on an open multiline boundary: stitch only the single boundary record.
-      local rec_end = scanner:scan_record(prev_open_start, total_lines, store, buf_ptr)
-      local expected_end = block_start + state.prefix_rows[block_idx] - 1
-      if rec_end ~= expected_end then
-        misses = misses + 1
-        repaired_end = repair_lines(scanner, store, buf_ptr, rec_end + 1, block_end, total_lines)
-        block.stale = true
-        prev_open_start = nil
-      else
-        fold_slow_rows(scanner, block, block_start, state.slow_rows[block_idx], buf_ptr)
-        prev_open_start = next_open
-      end
-    else
-      -- Speculation hit on a clean boundary: zero lines to re-parse.
-      fold_slow_rows(scanner, block, block_start, state.slow_rows[block_idx], buf_ptr)
-      prev_open_start = next_open
-    end
-  end
-
-  if prev_open_start ~= nil then
-    local rec_end = scanner:scan_record(prev_open_start, total_lines, store, buf_ptr)
-    if rec_end > repaired_end then
-      repaired_end = rec_end
-    end
-  end
-
-  local mostly_missed = num_blocks >= 8 and misses * 4 > num_blocks * 3
-  return math.max(nrows, repaired_end - start_lnum + 1), mostly_missed
-end
-
 --- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` in parallel using `WorkerPool`
---- and `ScanWorker`, committing results directly into `store`.
+--- and `ScanWorker`, committing results into `store` and reconciling boundaries via `ScanReconciler`.
 --- Returns `(scanned_lines, mostly_missed)`, or `nil` if parallel scan is disabled/unsupported.
 ---@param scanner CsvView.Scanner
 ---@param store CsvView.Store
@@ -610,22 +409,14 @@ end
 ---@return integer? scanned_lines
 ---@return boolean? mostly_missed
 function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, workers)
-  if not M.available or nrows <= 0 or not store._uniform then
+  if not M.available or nrows <= 0 or not store:is_uniform() then
     return nil
   end
   if (start_lnum - 1) % CAP ~= 0 then
     return nil
   end
-  if
-    scanner._delim_len ~= 1
-    or scanner._quote_byte == 0
-    or scanner._delim_first == 0
-    or scanner._custom_is_comment
-    or scanner._has_empty_comment
-  then
-    return nil
-  end
-  if buf_ptr == nil and not scanner._is_buffer_source then
+  local cfg = scanner:parallel_config()
+  if not cfg or (buf_ptr == nil and not cfg.is_buffer_source) then
     return nil
   end
 
@@ -639,30 +430,20 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     return nil
   end
 
-  local comment_buf, num_comments = pack_comment_prefixes(scanner)
+  local comment_buf, num_comments = pack_comment_prefixes(cfg.comment_prefixes)
   if num_comments < 0 then
     return nil
   end
   local comment_buf_addr = comment_buf ~= nil and ptr_to_u64(comment_buf) or ffi.new("uint64_t", 0)
 
   if start_lnum == 1 then
-    prewarm_first_slice(scanner, buf_ptr, nrows, total_lines)
+    prewarm_first_slice(scanner, cfg, buf_ptr, nrows, total_lines)
   end
 
-  local expected_ncols = scanner._expected_ncols or 0
+  local expected_ncols = cfg.expected_ncols
   local num_blocks = math.floor((nrows + CAP - 1) / CAP)
   local first_block_idx = math.floor((start_lnum - 1) / CAP) + 1
-
-  ---@type CsvView.ParallelScan.ReconcileState
-  local state = {
-    spec_inq = {},
-    end_inq = {},
-    prefix_rows = {},
-    suffix_start = {},
-    force_repair = {},
-    slow_rows = {},
-  }
-
+  local state = ScanReconciler.new_state()
   local next_block_idx = 0
   local failed = false
 
@@ -675,7 +456,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
       if
         prepare_block_job(
           slot,
-          scanner,
+          cfg,
           buf_ptr,
           start_lnum,
           nrows,
@@ -722,7 +503,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
       C.free(comment_buf)
     end
     for block_idx = 0, num_blocks - 1 do
-      reset_speculated_block(store, first_block_idx + block_idx)
+      store:reset_block(first_block_idx + block_idx)
     end
     M.available = false
     return nil
@@ -732,7 +513,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     C.free(comment_buf)
   end
 
-  return reconcile_boundaries(
+  return ScanReconciler.reconcile(
     scanner,
     store,
     buf_ptr,

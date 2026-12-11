@@ -230,6 +230,147 @@ function Store:count()
   return self.nlines
 end
 
+function Store:is_uniform()
+  return self._uniform
+end
+
+--- Copy precomputed column maxima and holder bitmask into `block`.
+---@param block table
+---@param col_max_src ffi.cdata*? const int32_t*
+---@param max_cols integer
+---@param holders_src ffi.cdata* const uint32_t* (HOLDER_WORDS elements)
+local function apply_block_widths(block, col_max_src, max_cols, holders_src)
+  if max_cols > 0 and col_max_src ~= nil then
+    ensure_bmax(block, max_cols)
+    ffi.copy(block.bmax, col_max_src, max_cols * 4)
+  end
+  block.bnc = max_cols
+  ffi.copy(block.holders, holders_src, HOLDER_WORDS * 4)
+  block.stale = false
+  block.all_placeholder = false
+end
+
+--- Commit a uniform single-line block (all rows share the same field count, no comments/multiline).
+---@param block_idx integer 1-based block index in `self.blocks`
+---@param field_count integer
+---@param col_max_src ffi.cdata*? const int32_t*
+---@param max_cols integer
+---@param holders_src ffi.cdata* const uint32_t*
+function Store:commit_uniform_block(block_idx, field_count, col_max_src, max_cols, holders_src)
+  local block = self.blocks[block_idx]
+  if block.ncont > 0 or block.ncomment > 0 then
+    self.ncont = self.ncont - block.ncont
+    self.ncomment = self.ncomment - block.ncomment
+    block.ncont = 0
+    block.ncomment = 0
+    self:_dirty(block_idx)
+  end
+  apply_block_widths(block, col_max_src, max_cols, holders_src)
+  block.uniform_nf = field_count
+  block.lines = nil
+end
+
+--- Commit a non-uniform block from parallel-scanned per-row metadata arrays.
+--- Rows in `[first_row, end_row)` are populated from the arrays; rows outside are marked `PLACEHOLDER`.
+---@param block_idx integer 1-based block index in `self.blocks`
+---@param first_row integer 0-based inclusive start row within block
+---@param end_row integer 0-based exclusive end row within block
+---@param nf_arr ffi.cdata*
+---@param aux_arr ffi.cdata*
+---@param skipped_arr ffi.cdata*
+---@param kind_arr ffi.cdata*
+---@param flags_arr ffi.cdata*
+---@param col_max_src ffi.cdata*? const int32_t*
+---@param max_cols integer
+---@param holders_src ffi.cdata* const uint32_t*
+function Store:commit_block_rows(
+  block_idx,
+  first_row,
+  end_row,
+  nf_arr,
+  aux_arr,
+  skipped_arr,
+  kind_arr,
+  flags_arr,
+  col_max_src,
+  max_cols,
+  holders_src
+)
+  local block = self.blocks[block_idx]
+  local old_ncont, old_ncomment = block.ncont, block.ncomment
+  apply_block_widths(block, col_max_src, max_cols, holders_src)
+  block.uniform_nf = nil
+
+  local lines = materialize_block(block)
+  local block_rows = block.n
+  local ncont = 0
+  local ncomment = 0
+  for row = first_row, end_row - 1 do
+    local row_kind = kind_arr[row]
+    local line_entry = lines[row]
+    line_entry.nf = nf_arr[row]
+    line_entry.aux = aux_arr[row]
+    line_entry.skipped = skipped_arr[row]
+    line_entry.kind = row_kind
+    line_entry.flags = flags_arr[row]
+    if row_kind == ML_CONT then
+      ncont = ncont + 1
+    elseif row_kind == COMMENT then
+      ncomment = ncomment + 1
+    end
+  end
+  for row = 0, first_row - 1 do
+    local line_entry = lines[row]
+    line_entry.nf, line_entry.aux, line_entry.skipped, line_entry.kind, line_entry.flags = 0, 0, 0, SINGLE, PLACEHOLDER
+  end
+  for row = end_row, block_rows - 1 do
+    local line_entry = lines[row]
+    line_entry.nf, line_entry.aux, line_entry.skipped, line_entry.kind, line_entry.flags = 0, 0, 0, SINGLE, PLACEHOLDER
+  end
+
+  block.ncont = ncont
+  block.ncomment = ncomment
+  if ncont ~= old_ncont or ncomment ~= old_ncomment then
+    self.ncont = self.ncont + (ncont - old_ncont)
+    self.ncomment = self.ncomment + (ncomment - old_ncomment)
+    self:_dirty(block_idx)
+  end
+end
+
+--- Reset a speculated block back to untouched placeholders and clear its column maxima / holders.
+---@param block_idx integer 1-based block index in `self.blocks`
+function Store:reset_block(block_idx)
+  local block = self.blocks[block_idx]
+  if block.ncont > 0 or block.ncomment > 0 then
+    self.ncont = self.ncont - block.ncont
+    self.ncomment = self.ncomment - block.ncomment
+    block.ncont = 0
+    block.ncomment = 0
+    self:_dirty(block_idx)
+  end
+  block.lines = nil
+  block.uniform_nf = nil
+  block.all_placeholder = true
+  Store.reset_block_bmax(block)
+end
+
+--- Mark a block's column maxima as stale so `_recompute_globals` rescans it.
+---@param block_idx integer 1-based block index in `self.blocks`
+function Store:mark_block_stale(block_idx)
+  self.blocks[block_idx].stale = true
+end
+
+--- Fold a single row's display widths into `self.blocks[block_idx]`.
+---@param block_idx integer 1-based block index in `self.blocks`
+---@param slot integer 0-based line slot within block
+---@param col_offset integer 0-based starting column index
+---@param widths ffi.cdata*
+---@param widths_offset integer 0-based starting index in `widths`
+---@param field_count integer
+function Store:fold_block_widths(block_idx, slot, col_offset, widths, widths_offset, field_count)
+  Store.fold_widths(self.blocks[block_idx], slot, col_offset, widths, widths_offset, field_count)
+end
+
 function Store:_dirty(index)
   local from = self._dirty_from
   if not from or index < from then
