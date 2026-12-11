@@ -14,7 +14,8 @@
 ---   2. Even on the main thread, calling `nvim_strwidth` per field allocates a Lua string and
 ---      crosses the C API boundary, making CJK-heavy CSVs significantly slower.
 ---   3. Learning codepoints lazily from Neovim avoids bundling Unicode width tables and keeps
----      zero startup cost while staying exact across `'ambiwidth'`, `'isprint'`, `'emoji'`, and `setcellwidths()`.
+---      zero startup cost while staying exact across `'ambiwidth'`, `'isprint'`, `'emoji'`,
+---      and `setcellwidths()` (applied on `M.reset()` / buffer parse).
 
 local ffi = require("ffi")
 local utf8 = require("csvview.utf8")

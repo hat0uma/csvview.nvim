@@ -36,7 +36,7 @@ end
 local function segment_bounds(metrics, lnum, index)
   local segs, seg_count = metrics:_segments(lnum)
   if index < 1 or index > seg_count then
-    return 0, 0
+    return nil, nil
   end
   local seg = segs[index - 1]
   return seg.offset, seg.end_offset
@@ -78,6 +78,9 @@ local function logical_field_range(metrics, store, lnum, col, skipped, count, fi
   if er ~= sr then
     _, ec = segment_bounds(metrics, er, col - end_offset)
   end
+  if not sc or not ec then
+    return
+  end
   return sr, sc, er, ec
 end
 
@@ -100,6 +103,9 @@ function M.field_range(metrics, lnum, col_idx)
       low = mid + 1
     elseif first == last then
       local sc, ec = segment_bounds(metrics, mid, col_idx)
+      if not sc or not ec then
+        return
+      end
       return mid, sc, mid, ec
     else
       return logical_field_range(metrics, store, mid, col_idx, skipped, count, first, last)

@@ -62,6 +62,9 @@ local function resolve_worker_count(workers)
     return math.min(16, n)
   end
   local cpus = (uv.available_parallelism and uv.available_parallelism()) or 4
+  if cpus <= 1 then
+    return 0
+  end
   return math.max(2, math.min(8, cpus - 1))
 end
 

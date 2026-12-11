@@ -176,6 +176,13 @@ end)
     --- performance issues when editing files with unmatched quotes.
     --- @type integer
     max_lookahead = 50,
+
+    --- Number of parallel worker threads (`vim.uv.new_thread`) used for bulk parsing large files.
+    --- - `nil`: automatically choose based on available CPU cores (default, up to 8)
+    --- - `1`: run bulk parsing on a single worker thread
+    --- - `0`: disable worker threads and parse only on the main thread
+    --- @type integer?
+    workers = nil,
   },
   view = {
     --- minimum width of a column

@@ -38,6 +38,8 @@ local function ensure_probed()
     return false
   end
 
+  local saved_eventignore = vim.o.eventignore
+  vim.o.eventignore = "all"
   local test_ok, passed = pcall(function()
     local buf = vim.api.nvim_create_buf(false, true)
     local cleanup_ok, res = pcall(function()
@@ -73,6 +75,7 @@ local function ensure_probed()
     pcall(vim.api.nvim_buf_delete, buf, { force = true })
     return cleanup_ok and res
   end)
+  vim.o.eventignore = saved_eventignore
 
   M.available = test_ok and passed == true
   return M.available

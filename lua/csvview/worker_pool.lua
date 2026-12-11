@@ -90,7 +90,7 @@ end
 --- OS-independent worker loop executed inside each `vim.uv.new_thread` LuaJIT VM.
 --- Must NOT capture any upvalues. Note: luv silently drops arguments past index 9 (`LUV_THREAD_MAXNUM_ARG = 9`).
 ---@param ctrl_bytes string
----@param combined_cdef string
+---@param job_cdef string
 ---@param job_ptr_type string
 ---@param factory_bc string
 ---@param sem_factory_bc string
@@ -100,7 +100,7 @@ end
 ---@param worker_package_path string
 local function pool_worker_main(
   ctrl_bytes,
-  combined_cdef,
+  job_cdef,
   job_ptr_type,
   factory_bc,
   sem_factory_bc,
@@ -113,24 +113,33 @@ local function pool_worker_main(
     package.path = worker_package_path .. ";" .. package.path
   end
   local ffi_t = require("ffi")
-  ffi_t.cdef(combined_cdef)
+  ffi_t.cdef([[
+    typedef struct {
+      uint64_t payload_ptr;
+      uint8_t stop;
+      uint8_t had_error;
+    } CsvViewWorkerCtrl;
+  ]])
 
   local box = ffi_t.new("void *[1]")
   ffi_t.copy(box, ctrl_bytes, ffi_t.sizeof("void *") --[[@as integer]])
   local ctrl = ffi_t.cast("CsvViewWorkerCtrl *", box[0]) --[[@as CsvView.WorkerCtrl]]
-  local job = ffi_t.cast(job_ptr_type, ffi_t.cast("uintptr_t", ctrl.payload_ptr))
 
   local attach_sem = assert(loadstring(sem_factory_bc))(ffi_t)
   local go_sem = attach_sem(go_handle)
   local slot_done_sem = attach_sem(slot_done_handle)
   local any_done_sem = attach_sem(any_done_handle)
 
+  local job = nil
   local process_fn = nil
-  local init_ok, fn_or_err = pcall(function()
+  local init_ok, job_or_err, fn_or_err = pcall(function()
+    ffi_t.cdef(job_cdef)
+    local typed_job = ffi_t.cast(job_ptr_type, ffi_t.cast("uintptr_t", ctrl.payload_ptr))
     local factory = assert(loadstring(factory_bc))
-    return factory(ffi_t)
+    return typed_job, factory(ffi_t)
   end)
   if init_ok and type(fn_or_err) == "function" then
+    job = job_or_err
     process_fn = fn_or_err
   end
 
@@ -242,7 +251,6 @@ function M.new(opts)
     _closed = false,
   }, WorkerPool)
 
-  local combined_cdef = CTRL_CDEF .. "\n" .. job_cdef
   local any_done_handle = any_done_sem:export()
   local worker_package_path = opts.package_path or ""
   local created = 0
@@ -281,7 +289,7 @@ function M.new(opts)
       self._threads[slot_id + 1] = uv.new_thread(
         pool_worker_main,
         ptr_to_bytes(ctrls + slot_id),
-        combined_cdef,
+        job_cdef,
         job_ptr_type,
         factory_bc,
         sem_factory_bc,

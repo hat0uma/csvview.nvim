@@ -11,8 +11,8 @@ local width_mod = require("csvview.width")
 local band = bit.band
 local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
-local BULK_BATCH_LINES = Store.CAP * 16
-local PARALLEL_SLICE_LINES = Store.CAP * 256
+local BULK_BATCH_LINES = Store.CAP
+local PARALLEL_SLICE_LINES = Store.CAP * 64
 
 local function find_max_row(metrics, col, width)
   local store = metrics._store
