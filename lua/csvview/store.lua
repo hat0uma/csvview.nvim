@@ -240,9 +240,15 @@ end
 ---@param max_cols integer
 ---@param holders_src ffi.cdata* const uint32_t* (HOLDER_WORDS elements)
 local function apply_block_widths(block, col_max_src, max_cols, holders_src)
+  local old_bnc = block.bnc
   if max_cols > 0 and col_max_src ~= nil then
     ensure_bmax(block, max_cols)
     ffi.copy(block.bmax, col_max_src, max_cols * 4)
+  end
+  if block.bmax and old_bnc > max_cols then
+    for k = max_cols, old_bnc - 1 do
+      block.bmax[k] = -1
+    end
   end
   block.bnc = max_cols
   ffi.copy(block.holders, holders_src, HOLDER_WORDS * 4)

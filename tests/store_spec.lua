@@ -119,6 +119,12 @@ describe("compact line store", function()
     assert.equals(8, store.blocks[1].bmax[1])
     assert.is_true(Store.holder_get(store.blocks[1], 10))
 
+    -- Re-committing with fewer columns clears previously populated trailing bmax entries to -1
+    local narrow_max = ffi.new("int32_t[1]", 4)
+    store:commit_uniform_block(1, 1, narrow_max, 1, holders)
+    assert.equals(4, store.blocks[1].bmax[0])
+    assert.equals(-1, store.blocks[1].bmax[1])
+
     -- 3. Non-uniform block rows commit (prefix placeholder + comment + continuation + suffix placeholder)
     local nf_arr = ffi.new("uint32_t[4]", 0, 0, 2, 0)
     local aux_arr = ffi.new("int32_t[4]", 0, 0, 1, 0)

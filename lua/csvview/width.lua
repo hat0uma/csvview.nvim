@@ -42,8 +42,12 @@ local MEMLINE_NUL = 0x0A -- Neovim memline encodes embedded NUL bytes as LF (`\n
 local C1_CTRL_END = 0x00A0
 local HANGUL_JAMO_MIN = 0x1100
 local HANGUL_JAMO_MAX = 0x11FF
-local GEN_PUNCT_MIN = 0x2000
-local GEN_PUNCT_MAX = 0x206F
+local GEN_PUNCT_FMT1_MIN = 0x200B -- ZWSP..RLM (joiners & bidi marks)
+local GEN_PUNCT_FMT1_MAX = 0x200F
+local GEN_PUNCT_FMT2_MIN = 0x2028 -- Line/Paragraph separators & bidi embeddings/overrides
+local GEN_PUNCT_FMT2_MAX = 0x202F
+local GEN_PUNCT_FMT3_MIN = 0x2060 -- Word Joiner, invisible operators & bidi isolates
+local GEN_PUNCT_FMT3_MAX = 0x206F
 local HANGUL_EXT_A_MIN = 0xA960
 local HANGUL_EXT_A_MAX = 0xA97F
 local HANGUL_EXT_B_MIN = 0xD7B0
@@ -82,9 +86,14 @@ local function is_cacheable_bmp(codepoint)
   then
     return false
   end
-  -- U+2000..U+206F (General Punctuation): contains joiners and bidi/format controls
-  -- (e.g. ZWJ U+200D, ZWNJ U+200C, LRM/RLM) that can merge or alter neighboring glyph clusters.
-  if codepoint >= GEN_PUNCT_MIN and codepoint <= GEN_PUNCT_MAX then
+  -- Format, joiner, separator, and bidi control sub-ranges within General Punctuation:
+  -- U+200B..U+200F (ZWSP/ZWNJ/ZWJ/LRM/RLM), U+2028..U+202F (LSEP/PSEP/bidi), U+2060..U+206F (WJ/isolates).
+  -- Common punctuation in between (e.g. U+2013 `–`, U+2014 `—`, U+2019 `’`, U+2022 `•`, U+2026 `…`) stays cacheable.
+  if
+    (codepoint >= GEN_PUNCT_FMT1_MIN and codepoint <= GEN_PUNCT_FMT1_MAX)
+    or (codepoint >= GEN_PUNCT_FMT2_MIN and codepoint <= GEN_PUNCT_FMT2_MAX)
+    or (codepoint >= GEN_PUNCT_FMT3_MIN and codepoint <= GEN_PUNCT_FMT3_MAX)
+  then
     return false
   end
   -- U+FFF0..U+FFFF (Specials): interlinear annotation controls, object replacement, and

@@ -19,15 +19,12 @@ local width_table_ref = width_mod.table
 local ml_get_buf = buf_reader.get_fn
 local ml_get_buf_len = buf_reader.len_fn
 
-pcall(
-  ffi.cdef,
-  [[
-  void *malloc(size_t size);
-  void *realloc(void *ptr, size_t size);
-  void free(void *ptr);
-  void *memchr(const void *s, int c, size_t n);
-]]
-)
+-- Declare each C symbol independently so an existing declaration from another plugin
+-- cannot abort unrelated declarations.
+pcall(ffi.cdef, "void *malloc(size_t size);")
+pcall(ffi.cdef, "void *realloc(void *ptr, size_t size);")
+pcall(ffi.cdef, "void free(void *ptr);")
+pcall(ffi.cdef, "void *memchr(const void *s, int c, size_t n);")
 
 ---@class CsvView.ParallelScan.SlotBuffers
 ---@field data ffi.cdata*? uint8_t* packed NUL-terminated line buffer
@@ -230,24 +227,23 @@ local function infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
   return 0
 end
 
---- Pre-warm the BMP width table on the first slice (up to 256 lines) and learn expected column count.
----@param scanner CsvView.Scanner
+--- Pre-warm the BMP width table on up to 256 lines starting at `start_lnum`.
 ---@param cfg CsvView.Scanner.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
+---@param start_lnum integer
 ---@param nrows integer
----@param total_lines integer
-local function prewarm_first_slice(scanner, cfg, buf_ptr, nrows, total_lines)
+local function prewarm_slice_widths(cfg, buf_ptr, start_lnum, nrows)
   local prewarm_rows = math.min(256, nrows)
   if buf_ptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
     for row = 0, prewarm_rows - 1 do
-      local line_ptr = ml_get_buf(buf_ptr, 1 + row)
-      local line_len = ml_get_buf_len(buf_ptr, 1 + row)
+      local line_ptr = ml_get_buf(buf_ptr, start_lnum + row)
+      local line_len = ml_get_buf_len(buf_ptr, start_lnum + row)
       if line_ptr ~= nil and line_len > 0 then
         width_mod.prewarm_ptr(line_ptr, line_len)
       end
     end
   else
-    local pre_lines = vim.api.nvim_buf_get_lines(cfg.bufnr, 0, prewarm_rows, false)
+    local pre_lines = vim.api.nvim_buf_get_lines(cfg.bufnr, start_lnum - 1, start_lnum - 1 + prewarm_rows, false)
     for row = 1, #pre_lines do
       local line_str = pre_lines[row]
       if #line_str > 0 then
@@ -255,7 +251,7 @@ local function prewarm_first_slice(scanner, cfg, buf_ptr, nrows, total_lines)
       end
     end
   end
-  cfg.expected_ncols = infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
+  cfg.prewarmed_width_gen = width_mod.generation()
 end
 
 --- Pack one block of up to `Store.CAP` lines into `slot`'s shared line buffer and populate job inputs.
@@ -440,7 +436,11 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   local comment_buf_addr = comment_buf ~= nil and ptr_to_u64(comment_buf) or ffi.new("uint64_t", 0)
 
   if start_lnum == 1 then
-    prewarm_first_slice(scanner, cfg, buf_ptr, nrows, total_lines)
+    prewarm_slice_widths(cfg, buf_ptr, 1, nrows)
+    cfg.expected_ncols = infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
+  elseif cfg.prewarmed_width_gen ~= width_mod.generation() then
+    -- Another buffer or option change reset the shared width cache between slices; re-warm.
+    prewarm_slice_widths(cfg, buf_ptr, start_lnum, nrows)
   end
 
   local expected_ncols = cfg.expected_ncols
@@ -478,28 +478,30 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     return false
   end
 
-  while next_block_idx < num_blocks do
-    local slot = active_pool:acquire()
-    if not slot then
-      break
-    end
-    submit_next_block(slot)
-  end
-
-  while active_pool:in_flight() > 0 do
-    local completed = active_pool:wait_any()
-    if not completed or not completed.ok then
-      failed = true
-      if completed then
-        active_pool:release(completed)
+  local loop_ok, loop_err = pcall(function()
+    while next_block_idx < num_blocks do
+      local slot = active_pool:acquire()
+      if not slot then
+        break
       end
-      break
+      submit_next_block(slot)
     end
-    harvest_block(completed, store, first_block_idx, state)
-    submit_next_block(completed)
-  end
 
-  if failed then
+    while active_pool:in_flight() > 0 do
+      local completed = active_pool:wait_any()
+      if not completed or not completed.ok then
+        failed = true
+        if completed then
+          active_pool:release(completed)
+        end
+        break
+      end
+      harvest_block(completed, store, first_block_idx, state)
+      submit_next_block(completed)
+    end
+  end)
+
+  if not loop_ok or failed then
     -- Join all running workers before freeing shared `comment_buf` to prevent use-after-free.
     shutdown_pool()
     if comment_buf ~= nil then
@@ -507,6 +509,9 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     end
     for block_idx = 0, num_blocks - 1 do
       store:reset_block(first_block_idx + block_idx)
+    end
+    if not loop_ok then
+      error(loop_err)
     end
     M.available = false
     return nil

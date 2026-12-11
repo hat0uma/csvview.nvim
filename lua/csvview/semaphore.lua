@@ -145,18 +145,12 @@ local function init_win32_backend()
   if not IS_WIN then
     return false
   end
-  local cdef_ok = pcall(
-    ffi.cdef,
-    [[
-      void *CreateSemaphoreA(void *attrs, long initial_count, long maximum_count, const char *name);
-      int ReleaseSemaphore(void *h, long release_count, long *prev_count);
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-      int CloseHandle(void *h);
-    ]]
-  )
-  if not cdef_ok then
-    return false
-  end
+  -- Declare each Win32 symbol independently so an existing declaration from another plugin
+  -- (e.g. `CloseHandle` or `WaitForSingleObject`) cannot abort unrelated declarations.
+  pcall(ffi.cdef, "void *CreateSemaphoreA(void *attrs, long initial_count, long maximum_count, const char *name);")
+  pcall(ffi.cdef, "int ReleaseSemaphore(void *h, long release_count, long *prev_count);")
+  pcall(ffi.cdef, "uint32_t WaitForSingleObject(void *h, uint32_t ms);")
+  pcall(ffi.cdef, "int CloseHandle(void *h);")
   local load_ok, lib = pcall(ffi.load, "kernel32")
   if not load_ok or not lib then
     return false
@@ -176,13 +170,8 @@ end
 ---@param worker_ffi table
 ---@return fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle
 local function win32_worker_factory(worker_ffi)
-  pcall(
-    worker_ffi.cdef,
-    [[
-      int ReleaseSemaphore(void *h, long release_count, long *prev_count);
-      uint32_t WaitForSingleObject(void *h, uint32_t ms);
-    ]]
-  )
+  pcall(worker_ffi.cdef, "int ReleaseSemaphore(void *h, long release_count, long *prev_count);")
+  pcall(worker_ffi.cdef, "uint32_t WaitForSingleObject(void *h, uint32_t ms);")
   local worker_kernel32 = worker_ffi.load("kernel32") --[[@as CsvView.Semaphore.Win32Kernel32]]
   local ptr_size = worker_ffi.sizeof("void *")
   local handle_mt = {
@@ -420,6 +409,8 @@ function PosixSemaphore:wait()
   retry_io(C.read, read_fd, self._token_buf)
 end
 
+--- Non-blocking acquire for the POSIX pipe backend.
+--- Note: `poll` + blocking `read` assumes a single consumer per semaphore (which holds for `WorkerPool`).
 ---@return boolean
 function PosixSemaphore:trywait()
   local read_fd = self._read_fd

@@ -147,6 +147,7 @@ M.is_number_ptr = is_number_ptr
 ---@field comment_prefixes string[]
 ---@field is_buffer_source boolean
 ---@field expected_ncols integer
+---@field prewarmed_width_gen integer
 
 ---@class CsvView.Scanner
 ---@field _bufnr integer
@@ -287,6 +288,7 @@ function Scanner:parallel_config()
     comment_prefixes = self._comment_prefixes,
     is_buffer_source = self._is_buffer_source,
     expected_ncols = 0,
+    prewarmed_width_gen = -1,
   }
   self._parallel_cfg = cfg
   return cfg

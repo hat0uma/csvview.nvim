@@ -58,10 +58,13 @@ local function init()
     return false
   end
 
-  local ok = pcall(ffi.cdef, [[
-    void *malloc(size_t size);
-    void free(void *ptr);
-  ]] .. CTRL_CDEF)
+  -- Declare each symbol independently so a prior `malloc`/`free` declaration cannot block `CsvViewWorkerCtrl`.
+  pcall(ffi.cdef, "void *malloc(size_t size);")
+  pcall(ffi.cdef, "void free(void *ptr);")
+  pcall(ffi.cdef, CTRL_CDEF)
+  local ok = pcall(function()
+    return C.malloc, C.free, ffi.sizeof("CsvViewWorkerCtrl")
+  end)
   if not ok then
     return false
   end
@@ -330,6 +333,9 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
 function WorkerPool:acquire()
+  if self._closed then
+    return nil
+  end
   local free_ids = self._free_ids
   local num_free = #free_ids
   if num_free == 0 then
@@ -345,6 +351,9 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@param slot CsvView.WorkerSlot<T>
 function WorkerPool:submit(slot)
+  if self._closed then
+    return
+  end
   local slot_id = slot.id
   local ctrl = self._ctrls[slot_id]
   ctrl.had_error = 0
@@ -357,7 +366,7 @@ end
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
 function WorkerPool:wait_any()
-  if self._in_flight <= 0 then
+  if self._closed or self._in_flight <= 0 then
     return nil
   end
   self._any_done_sem:wait()

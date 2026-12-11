@@ -133,6 +133,13 @@ describe("width differential against Neovim public API", function()
     -- Embedded NUL truncates like C strings / Neovim memline
     local nul_str = "abc\0def"
     assert.equals(3, ptr_width(nul_str))
+
+    -- Common General Punctuation stays cacheable (not forced to Tier-2 slow_rows)
+    for _, cp in ipairs({ 0x2013, 0x2014, 0x2019, 0x2022, 0x2026 }) do
+      local ch = encode_utf8(cp)
+      assert.equals(vim.api.nvim_strwidth(ch), ptr_width(ch))
+      assert.is_true(width.table[cp] > 0 and width.table[cp] < 255)
+    end
   end)
 
   it("tracks option generation and invalidates cache on sync_options()", function()

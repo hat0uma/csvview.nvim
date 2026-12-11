@@ -287,9 +287,10 @@ function Metrics:step(units, budget_ns)
   end
 
   local remaining = math.max(1, units)
-  if self._bulk and budget_ns and budget_ns > 0 and units >= 50 then
+  if self._bulk and budget_ns and budget_ns > 0 then
     -- Chunked Pure LuaJIT uv.new_thread parallel pipeline: works for arbitrary file sizes
     -- (including millions of lines) while staying within the scheduler frame budget.
+    local realigning = false
     local q = queue[1]
     if parallel_scan.available and not self._skip_parallel and q and store._uniform then
       local avail = q.e - q.s + 1
@@ -321,9 +322,10 @@ function Metrics:step(units, budget_ns)
         -- Finish just the remainder of this partial block so the next step realigns on Store.CAP.
         local to_boundary = Store.CAP - ((q.s - 1) % Store.CAP)
         remaining = math.max(1, to_boundary)
+        realigning = true
       end
     end
-    if remaining == math.max(1, units) then
+    if not realigning and units >= 50 then
       remaining = math.max(remaining, BULK_BATCH_LINES)
     end
   end

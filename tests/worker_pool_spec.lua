@@ -113,6 +113,9 @@ describe("worker pool", function()
     pool:release(done2)
 
     pool:shutdown()
+    assert.is_nil(pool:acquire())
+    assert.is_nil(pool:wait_any())
+    pool:submit(done2)
   end)
 
   it("invokes on_slot_free for partially initialized slots when M.new aborts mid-loop", function()
