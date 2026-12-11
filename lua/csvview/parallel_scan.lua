@@ -78,6 +78,16 @@ local function resolve_worker_count(workers)
   return math.max(2, math.min(8, cpus - 1))
 end
 
+---@return string
+local function resolve_worker_package_path()
+  local files = vim.api.nvim_get_runtime_file("lua/csvview/utf8.lua", false)
+  if files and files[1] then
+    local lua_root = files[1]:gsub("[/\\]csvview[/\\]utf8%.lua$", "")
+    return lua_root .. "/?.lua;" .. lua_root .. "/?/init.lua"
+  end
+  return package.path
+end
+
 ---@param nworkers integer
 ---@return CsvView.WorkerPool<CsvView.ScanJob>?
 local function ensure_pool(nworkers)
@@ -95,6 +105,7 @@ local function ensure_pool(nworkers)
     job_cdef = ScanWorker.JOB_CDEF,
     job_type = ScanWorker.JOB_TYPE,
     worker_factory = ScanWorker.create_handler,
+    package_path = resolve_worker_package_path(),
     ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
     on_slot_init = function(slot)
       local data = C.malloc(INITIAL_SLOT_CAP)

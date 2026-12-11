@@ -23,6 +23,7 @@ local uv = vim.uv
 ---@field on_slot_init? fun(slot: CsvView.WorkerSlot<T>) Optional hook invoked once per slot before worker threads start
 ---@field on_slot_free? fun(slot: CsvView.WorkerSlot<T>) Optional hook invoked once per slot after worker threads join
 ---@field sync_backend? CsvView.Semaphore.Backend Optional semaphore backend override (primarily for tests)
+---@field package_path? string Optional Lua `package.path` prefix prepended inside each worker VM so workers can `require` pure LuaJIT modules
 
 ---@class CsvView.WorkerPool<T>
 ---@field package _nworkers integer
@@ -98,6 +99,7 @@ end
 ---@param go_handle CsvView.Semaphore.Handle
 ---@param slot_done_handle CsvView.Semaphore.Handle
 ---@param any_done_handle CsvView.Semaphore.Handle
+---@param worker_package_path string
 local function pool_worker_main(
   ctrl_bytes,
   combined_cdef,
@@ -106,8 +108,12 @@ local function pool_worker_main(
   sem_factory_bc,
   go_handle,
   slot_done_handle,
-  any_done_handle
+  any_done_handle,
+  worker_package_path
 )
+  if worker_package_path ~= "" then
+    package.path = worker_package_path .. ";" .. package.path
+  end
   local ffi_t = require("ffi")
   ffi_t.cdef(combined_cdef)
 
@@ -242,6 +248,7 @@ function M.new(opts)
 
   local combined_cdef = CTRL_CDEF .. "\n" .. job_cdef
   local any_done_handle = any_done_sem:export()
+  local worker_package_path = opts.package_path or ""
   local created = 0
   local on_slot_init = opts.on_slot_init
   local init_ok = pcall(function()
@@ -285,7 +292,8 @@ function M.new(opts)
         sem_factory_bc,
         go_sem:export(),
         slot_done_sem:export(),
-        any_done_handle
+        any_done_handle,
+        worker_package_path
       )
       created = w + 1
     end

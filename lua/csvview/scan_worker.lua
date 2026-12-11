@@ -92,7 +92,9 @@ M.JOB_CDEF = [[
 ---@return fun(job: CsvView.ScanJob)
 function M.create_handler(ffi_t)
   local bit_t = require("bit")
+  local utf8_t = require("csvview.utf8")
   local band, bor, lshift, rshift = bit_t.band, bit_t.bor, bit_t.lshift, bit_t.rshift
+  local decode_bmp = utf8_t.decode_bmp
   local C_t = ffi_t.C
 
   -- Fixed Store ABI constants (asserted at module load on the main thread).
@@ -127,7 +129,7 @@ function M.create_handler(ffi_t)
   end
 
   --- Compute Tier-1 BMP UTF-8 display width from the shared read-only width cache `cw`.
-  --- Worker threads cannot call Neovim's main-thread-only `linetabsize_col`, so this table
+  --- Worker threads cannot call Neovim's main-thread-only width APIs, so this table
   --- (pre-warmed by `width.lua`) lets non-ASCII/CJK fields be measured lock-free in parallel.
   --- Returns `>= 0` for exact width, or `-1` if the row requires main-thread resolution (`slow_rows`).
   ---@param cw ffi.cdata*
@@ -146,41 +148,17 @@ function M.create_handler(ffi_t)
         end
         w = w + 1
         i = i + 1
-      elseif b >= 0xC2 and b < 0xE0 then
-        if i + 1 >= e then
-          return -1
-        end
-        local b1 = p[i + 1]
-        if band(b1, 0xC0) ~= 0x80 then
-          return -1
-        end
-        local cp = bor(lshift(band(b, 0x1F), 6), band(b1, 0x3F))
-        local v = cw[cp]
-        if v == 0 or v == 255 then
-          return -1
-        end
-        w = w + v - 1
-        i = i + 2
-      elseif b >= 0xE0 and b < 0xF0 then
-        if i + 2 >= e then
-          return -1
-        end
-        local b1, b2 = p[i + 1], p[i + 2]
-        if band(b1, 0xC0) ~= 0x80 or band(b2, 0xC0) ~= 0x80 then
-          return -1
-        end
-        local cp = bor(lshift(band(b, 0x0F), 12), lshift(band(b1, 0x3F), 6), band(b2, 0x3F))
-        if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) then
-          return -1
-        end
-        local v = cw[cp]
-        if v == 0 or v == 255 then
-          return -1
-        end
-        w = w + v - 1
-        i = i + 3
       else
-        return -1
+        local cp, len = decode_bmp(p, i, e)
+        if not cp then
+          return -1
+        end
+        local v = cw[cp]
+        if v == 0 or v == 255 then
+          return -1
+        end
+        w = w + v - 1
+        i = i + len
       end
     end
     return w
