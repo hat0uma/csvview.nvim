@@ -1,9 +1,12 @@
+local bit = require("bit")
 local ffi = require("ffi")
 
 local C = ffi.C
+local band = bit.band
 local uv = vim.uv
 
 local IS_WIN = ffi.os == "Windows"
+local IS_OSX = ffi.os == "OSX"
 local EINTR = 4
 local POLLIN = 1
 local WAIT_OBJECT_0 = 0
@@ -112,26 +115,20 @@ local function init_posix_backend()
   if IS_WIN then
     return false
   end
-  local cdef_ok = pcall(
+  -- Declare each POSIX symbol independently so an existing declaration from another plugin
+  -- (e.g. `poll` or `struct pollfd`) cannot abort unrelated declarations.
+  pcall(ffi.cdef, "int pipe(int fds[2]);")
+  pcall(ffi.cdef, "ssize_t read(int fd, void *buf, size_t count);")
+  pcall(ffi.cdef, "ssize_t write(int fd, const void *buf, size_t count);")
+  pcall(ffi.cdef, "int close(int fd);")
+  pcall(ffi.cdef, "struct pollfd { int fd; short events; short revents; };")
+  pcall(
     ffi.cdef,
-    [[
-      int pipe(int fds[2]);
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-      int close(int fd);
-      struct csvview_sem_pollfd {
-        int fd;
-        short events;
-        short revents;
-      };
-      int poll(struct csvview_sem_pollfd *fds, unsigned int nfds, int timeout);
-    ]]
+    IS_OSX and "int poll(struct pollfd *fds, unsigned int nfds, int timeout);"
+      or "int poll(struct pollfd *fds, unsigned long nfds, int timeout);"
   )
-  if not cdef_ok then
-    return false
-  end
   return pcall(function()
-    return C.pipe, C.read, C.write, C.close, C.poll
+    return C.pipe, C.read, C.write, C.close, C.poll, ffi.sizeof("struct pollfd")
   end)
 end
 
@@ -209,22 +206,18 @@ end
 ---@param worker_ffi table
 ---@return fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle
 local function posix_worker_factory(worker_ffi)
+  pcall(worker_ffi.cdef, "ssize_t read(int fd, void *buf, size_t count);")
+  pcall(worker_ffi.cdef, "ssize_t write(int fd, const void *buf, size_t count);")
+  pcall(worker_ffi.cdef, "struct pollfd { int fd; short events; short revents; };")
   pcall(
     worker_ffi.cdef,
-    [[
-      ssize_t read(int fd, void *buf, size_t count);
-      ssize_t write(int fd, const void *buf, size_t count);
-      struct csvview_sem_pollfd {
-        int fd;
-        short events;
-        short revents;
-      };
-      int poll(struct csvview_sem_pollfd *fds, unsigned int nfds, int timeout);
-    ]]
+    worker_ffi.os == "OSX" and "int poll(struct pollfd *fds, unsigned int nfds, int timeout);"
+      or "int poll(struct pollfd *fds, unsigned long nfds, int timeout);"
   )
   local worker_C = worker_ffi.C
+  local worker_band = require("bit").band
   local token_buf = worker_ffi.new("uint8_t[1]", 1)
-  local pollfd = worker_ffi.new("struct csvview_sem_pollfd[1]")
+  local pollfd = worker_ffi.new("struct pollfd[1]")
   local handle_mt = {
     __index = {
       wait = function(self)
@@ -243,11 +236,12 @@ local function posix_worker_factory(worker_ffi)
         pollfd[0].events = 1
         pollfd[0].revents = 0
         local poll_res = worker_C.poll(pollfd, 1, 0)
-        if poll_res > 0 and pollfd[0].revents ~= 0 then
+        if poll_res > 0 and worker_band(pollfd[0].revents, 1) ~= 0 then
+          local read_res
           repeat
-            local read_res = worker_C.read(self._read_fd, token_buf, 1)
+            read_res = worker_C.read(self._read_fd, token_buf, 1)
           until read_res >= 0 or worker_ffi.errno() ~= 4
-          return true
+          return read_res == 1
         end
         return false
       end,
@@ -319,7 +313,7 @@ function M.new(initial, opts)
       return nil
     end
     local token_buf = ffi.new("uint8_t[1]", 1)
-    local pollfd = ffi.new("struct csvview_sem_pollfd[1]")
+    local pollfd = ffi.new("struct pollfd[1]")
     pollfd[0].fd = fds[0]
     pollfd[0].events = POLLIN
     pollfd[0].revents = 0
@@ -350,6 +344,9 @@ end
 
 --- Increment the semaphore count and wake one blocked waiter (release barrier).
 function Semaphore:post()
+  if self._closed then
+    return
+  end
   local backend = self._backend
   if backend == "uv" then
     local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
@@ -366,6 +363,9 @@ end
 
 --- Decrement the semaphore count, blocking while zero (acquire barrier).
 function Semaphore:wait()
+  if self._closed then
+    return
+  end
   local backend = self._backend
   if backend == "uv" then
     local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
@@ -382,6 +382,9 @@ end
 --- Attempt to decrement the semaphore without blocking (acquire barrier when `true`).
 ---@return boolean acquired
 function Semaphore:trywait()
+  if self._closed then
+    return false
+  end
   local backend = self._backend
   if backend == "uv" then
     local uv_sem = self._uv_sem --[[@as uv.luv_sem_t]]
@@ -393,10 +396,9 @@ function Semaphore:trywait()
     local pollfd = self._pollfd --[[@as ffi.cdata*]]
     pollfd[0].revents = 0
     local poll_res = C.poll(pollfd, 1, 0)
-    if poll_res > 0 and pollfd[0].revents ~= 0 then
+    if poll_res > 0 and band(pollfd[0].revents, POLLIN) ~= 0 then
       local token_buf = self._token_buf --[[@as ffi.cdata*]]
-      retry_io(C.read, self._read_fd --[[@as integer]], token_buf)
-      return true
+      return retry_io(C.read, self._read_fd --[[@as integer]], token_buf) == 1
     end
     return false
   end

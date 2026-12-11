@@ -428,9 +428,10 @@ function WorkerPool:shutdown()
   end
 
   local on_slot_free = self._on_slot_free
-  for slot_id = 0, num_workers - 1 do
-    if on_slot_free and self._slots[slot_id] then
-      pcall(on_slot_free, self._slots[slot_id])
+  if on_slot_free then
+    -- Free all initialized slots (including a partially initialized slot if M.new aborted mid-loop).
+    for _, slot in pairs(self._slots) do
+      pcall(on_slot_free, slot)
     end
   end
 

@@ -37,6 +37,9 @@ describe("semaphore", function()
 
         s0:close()
         s0:close()
+        s0:post()
+        s0:wait()
+        assert.is_false(s0:trywait())
 
         local s2 = assert(Semaphore.new(2, { backend = backend }))
         assert.is_true(s2:trywait())

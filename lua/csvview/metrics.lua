@@ -270,6 +270,7 @@ function Metrics:_check_open_quote_eof(first, last, terminated, bptr)
 end
 
 function Metrics:step(units, budget_ns)
+  width_mod.sync_options()
   local queue, store, scanner = self._queue, self._store, self._scanner
   local bptr = self:_get_bptr()
   local total_lines = store.nlines

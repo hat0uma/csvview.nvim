@@ -2,7 +2,7 @@ local util = require("csvview.util")
 local hrtime = vim.uv.hrtime
 
 ---@class CsvView.Scheduler.Task
----@field step fun(self: CsvView.Scheduler.Task, units: integer): boolean
+---@field step fun(self: CsvView.Scheduler.Task, units: integer, budget_ns?: number): boolean
 ---@field finish fun(self: CsvView.Scheduler.Task, err: string?)
 
 ---@class CsvView.Scheduler.Job
@@ -75,7 +75,7 @@ function Job:flush()
       local generation = self._generation
       local ok, err = xpcall(function()
         while self._active and generation == self._generation do
-          if self._task:step(self._granularity) then
+          if self._task:step(self._granularity, self._budget_ns) then
             return
           end
         end

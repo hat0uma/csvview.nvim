@@ -305,6 +305,9 @@ local function prepare_block_job(
       local lnum = block_start + row
       local line_ptr = ml_get_buf(buf_ptr, lnum)
       local line_len = ml_get_buf_len(buf_ptr, lnum)
+      if line_ptr == nil or line_len < 0 then
+        return false
+      end
       local need = used + line_len + 1
       if need > cap then
         local grown = ensure_slot_data_cap(slot, need)
@@ -735,14 +738,21 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     submit_next_block(completed)
   end
 
-  if comment_buf ~= nil then
-    C.free(comment_buf)
-  end
-
   if failed then
+    -- Join all running workers before freeing shared `comment_buf` to prevent use-after-free.
     shutdown_pool()
+    if comment_buf ~= nil then
+      C.free(comment_buf)
+    end
+    for block_idx = 0, num_blocks - 1 do
+      reset_speculated_block(store, first_block_idx + block_idx)
+    end
     M.available = false
     return nil
+  end
+
+  if comment_buf ~= nil then
+    C.free(comment_buf)
   end
 
   return reconcile_boundaries(

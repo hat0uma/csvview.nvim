@@ -114,4 +114,31 @@ describe("worker pool", function()
 
     pool:shutdown()
   end)
+
+  it("invokes on_slot_free for partially initialized slots when M.new aborts mid-loop", function()
+    local inited = {}
+    local freed = {}
+    local pool = WorkerPool.new({
+      workers = 3,
+      job_cdef = TEST_JOB_CDEF,
+      job_type = "CsvViewTestPoolJob",
+      worker_factory = test_factory,
+      on_slot_init = function(slot)
+        inited[slot.id] = true
+        if slot.id == 1 then
+          error("simulated slot init failure")
+        end
+      end,
+      on_slot_free = function(slot)
+        freed[slot.id] = true
+      end,
+    })
+
+    assert.is_nil(pool)
+    assert.is_true(inited[0])
+    assert.is_true(inited[1])
+    assert.is_true(freed[0])
+    assert.is_true(freed[1])
+    assert.is_nil(freed[2])
+  end)
 end)

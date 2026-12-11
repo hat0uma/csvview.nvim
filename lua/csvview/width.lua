@@ -102,6 +102,8 @@ function M.reset()
 end
 
 --- Reset only if relevant Neovim display-width options changed.
+--- Dynamic `setcellwidths()` changes are not polled here to avoid per-render allocation;
+--- they take effect on the next `M.reset()` (e.g. buffer re-parse).
 function M.sync_options()
   local ambiwidth, isprint, emoji = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
   if ambiwidth ~= last_ambiwidth or isprint ~= last_isprint or emoji ~= last_emoji then

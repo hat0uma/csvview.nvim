@@ -1,6 +1,7 @@
 local Store = require("csvview.store")
 local api = vim.api
 local ffi = require("ffi")
+local width_mod = require("csvview.width")
 local EXTMARK_NS = api.nvim_create_namespace("csv_extmark")
 local BORDER_CHAR = "│"
 local RENDERED_PAGE_SIZE = 256
@@ -111,6 +112,7 @@ local function render_lines(self, top_lnum, bot_lnum, context)
   local delim_len = metrics._store.delim_len
   local col_max = metrics._col_max
   local bptr = metrics:_get_bptr()
+  width_mod.sync_options()
   local buf = self.bufnr
   local set_extmark = api.nvim_buf_set_extmark
   local max = math.max
