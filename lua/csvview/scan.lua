@@ -6,8 +6,7 @@ local width_mod = require("csvview.width")
 
 local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
 local field_width_ptr = width_mod.field_width_ptr
-local ensure_bmax = Store.ensure_bmax
-local holder_set = Store.holder_set
+local fold_widths = Store.fold_widths
 local reset_block_bmax = Store.reset_block_bmax
 local cast = ffi.cast
 local u8ptr_t = ffi.typeof("const uint8_t *")
@@ -346,35 +345,6 @@ local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
     end
   end
   return true
-end
-
-local function fold_widths(block, slot, col_offset, widths, widths_offset, field_count)
-  if field_count <= 0 then
-    return
-  end
-  local max_col = col_offset + field_count
-  if max_col > block.bmax_cap then
-    ensure_bmax(block, max_col)
-  end
-  if max_col > block.bnc then
-    block.bnc = max_col
-  end
-  local col_max = block.bmax
-  local is_holder = false
-  for j = 0, field_count - 1 do
-    local col_idx = col_offset + j
-    local field_width = widths[widths_offset + j]
-    local existing_max = col_max[col_idx]
-    if field_width >= existing_max then
-      if field_width > existing_max then
-        col_max[col_idx] = field_width
-      end
-      is_holder = true
-    end
-  end
-  if is_holder then
-    holder_set(block, slot)
-  end
 end
 
 --- Scan a single physical line into `self._ml_widths` starting at `widths_offset`.

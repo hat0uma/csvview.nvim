@@ -166,6 +166,43 @@ function Store.reset_block_bmax(block)
   block.stale = false
 end
 
+--- Fold a row's display widths into `block.bmax` / `block.bnc` and set its holder bit if it
+--- meets or raises any column maximum.
+---@param block table
+---@param slot integer 0-based line slot within `block`
+---@param col_offset integer 0-based starting column index (e.g. `skipped` for continuations)
+---@param widths ffi.cdata* int32_t[]
+---@param widths_offset integer 0-based starting index in `widths`
+---@param field_count integer
+function Store.fold_widths(block, slot, col_offset, widths, widths_offset, field_count)
+  if field_count <= 0 then
+    return
+  end
+  local max_col = col_offset + field_count
+  if max_col > block.bmax_cap then
+    ensure_bmax(block, max_col)
+  end
+  if max_col > block.bnc then
+    block.bnc = max_col
+  end
+  local col_max = block.bmax
+  local is_holder = false
+  for j = 0, field_count - 1 do
+    local col_idx = col_offset + j
+    local field_width = widths[widths_offset + j]
+    local existing_max = col_max[col_idx]
+    if field_width >= existing_max then
+      if field_width > existing_max then
+        col_max[col_idx] = field_width
+      end
+      is_holder = true
+    end
+  end
+  if is_holder then
+    holder_set(block, slot)
+  end
+end
+
 Store.ensure_bmax = ensure_bmax
 Store.holder_get = holder_get
 Store.holder_set = holder_set

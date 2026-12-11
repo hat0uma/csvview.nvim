@@ -10,7 +10,7 @@ local CAP = Store.CAP
 local COMMENT, SINGLE, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER = Store.PLACEHOLDER
 local ensure_bmax = Store.ensure_bmax
-local holder_set = Store.holder_set
+local fold_widths = Store.fold_widths
 local materialize_block = Store.materialize_block
 local reset_block_bmax = Store.reset_block_bmax
 local ptr_to_u64 = WorkerPool.ptr_to_u64
@@ -485,30 +485,7 @@ local function fold_slow_rows(scanner, block, block_start, rows, buf_ptr)
     local line_ptr, line_len, from_memline = scanner:_get_line_ptr(block_start + slot, buf_ptr)
     if line_ptr ~= nil then
       local field_count = scanner:_scan_line_collect(line_ptr, line_len, from_memline, kind == ML_CONT, 0)
-      local widths = scanner._ml_widths
-      local max_col = col_offset + field_count
-      if max_col > block.bmax_cap then
-        ensure_bmax(block, max_col)
-      end
-      if max_col > block.bnc then
-        block.bnc = max_col
-      end
-      local col_max = block.bmax
-      local is_holder = false
-      for j = 0, field_count - 1 do
-        local col_idx = col_offset + j
-        local field_width = widths[j]
-        local existing_max = col_max[col_idx]
-        if field_width >= existing_max then
-          if field_width > existing_max then
-            col_max[col_idx] = field_width
-          end
-          is_holder = true
-        end
-      end
-      if is_holder then
-        holder_set(block, slot)
-      end
+      fold_widths(block, slot, col_offset, scanner._ml_widths, 0, field_count)
     end
   end
 end
