@@ -26,7 +26,7 @@ local M = {}
 ---@param p ffi.cdata* const uint8_t*
 ---@param i integer 0-based start offset
 ---@param e integer 0-based exclusive end offset
----@return integer? cp
+---@return integer? codepoint
 ---@return integer len
 function M.decode_bmp(p, i, e)
   local b = p[i]
@@ -47,11 +47,12 @@ function M.decode_bmp(p, i, e)
     if band(b1, UTF8_CONT_MASK) ~= UTF8_CONT_TAG or band(b2, UTF8_CONT_MASK) ~= UTF8_CONT_TAG then
       return nil, 0
     end
-    local cp = bor(lshift(band(b, UTF8_3B_DATA), 12), lshift(band(b1, UTF8_CONT_DATA), 6), band(b2, UTF8_CONT_DATA))
-    if cp < UTF8_3B_CP_MIN or (cp >= UTF16_SURROGATE_MIN and cp <= UTF16_SURROGATE_MAX) then
+    local codepoint =
+      bor(lshift(band(b, UTF8_3B_DATA), 12), lshift(band(b1, UTF8_CONT_DATA), 6), band(b2, UTF8_CONT_DATA))
+    if codepoint < UTF8_3B_CP_MIN or (codepoint >= UTF16_SURROGATE_MIN and codepoint <= UTF16_SURROGATE_MAX) then
       return nil, 0
     end
-    return cp, 3
+    return codepoint, 3
   end
   return nil, 0
 end

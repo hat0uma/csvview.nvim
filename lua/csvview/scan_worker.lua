@@ -128,16 +128,16 @@ function M.create_handler(ffi_t)
     last_d, last_q = d, q
   end
 
-  --- Compute Tier-1 BMP UTF-8 display width from the shared read-only width cache `cw`.
+  --- Compute Tier-1 BMP UTF-8 display width from the shared read-only `width_cache`.
   --- Worker threads cannot call Neovim's main-thread-only width APIs, so this table
   --- (pre-warmed by `width.lua`) lets non-ASCII/CJK fields be measured lock-free in parallel.
   --- Returns `>= 0` for exact width, or `-1` if the row requires main-thread resolution (`slow_rows`).
-  ---@param cw ffi.cdata*
+  ---@param width_cache ffi.cdata*
   ---@param p ffi.cdata*
   ---@param s integer
   ---@param e integer
   ---@return integer
-  local function wide_worker(cw, p, s, e)
+  local function wide_worker(width_cache, p, s, e)
     local w = 0
     local i = s
     while i < e do
@@ -149,15 +149,15 @@ function M.create_handler(ffi_t)
         w = w + 1
         i = i + 1
       else
-        local cp, len = decode_bmp(p, i, e)
-        if not cp then
+        local codepoint, len = decode_bmp(p, i, e)
+        if not codepoint then
           return -1
         end
-        local v = cw[cp]
-        if v == 0 or v == 255 then
+        local cached = width_cache[codepoint]
+        if cached == 0 or cached == 255 then
           return -1
         end
-        w = w + v - 1
+        w = w + cached - 1
         i = i + len
       end
     end

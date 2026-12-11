@@ -1,15 +1,15 @@
 --- Three-tier display-width engine matching Neovim's `strdisplaywidth` / `nvim_strwidth`:
 ---   - Tier 0 (ASCII fast path): printable ASCII bytes (`0x20..0x7E`) have width = byte length.
----   - Tier 1 (BMP codepoint cache `cw[0x10000]`): decodes 2/3-byte UTF-8 via `csvview.utf8` and
----     looks up codepoints lazily learned via `vim.api.nvim_strwidth`.
+---   - Tier 1 (BMP codepoint cache `width_cache[0x10000]`): decodes 2/3-byte UTF-8 via `csvview.utf8`
+---     and looks up codepoints lazily learned via `vim.api.nvim_strwidth`.
 ---     Values: `CACHE_EMPTY` = uncached, `CACHE_UNSAFE` = context-sensitive, else `cells + CACHE_WIDTH_BIAS`.
 ---   - Tier 2 (fallback): calls `vim.api.nvim_strwidth` (or `vim.fn.strdisplaywidth` when the field
 ---     contains `\t`) for tabs, control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive chars.
 ---
---- Why Tier 1 (`cw[0x10000]`) cannot simply be replaced by Tier 0 + Tier 2:
+--- Why Tier 1 (`width_cache[0x10000]`) cannot simply be replaced by Tier 0 + Tier 2:
 ---   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `vim.api.nvim_strwidth` or
 ---      `vim.fn.strdisplaywidth` because those APIs only exist on the main thread. Without the
----      shared read-only `cw` table, every row containing any non-ASCII character (e.g. CJK/UTF-8)
+---      shared read-only `width_cache` table, every row containing any non-ASCII character (e.g. CJK/UTF-8)
 ---      would be deferred to `slow_rows` and re-scanned single-threaded on the main thread.
 ---   2. Even on the main thread, calling `nvim_strwidth` per field allocates a Lua string and
 ---      crosses the C API boundary, making CJK-heavy CSVs significantly slower.
@@ -37,45 +37,65 @@ local ASCII_DEL = 0x7F -- DEL control character
 local ASCII_LIMIT = 0x80 -- first non-ASCII byte
 local MEMLINE_NUL = 0x0A -- Neovim memline encodes embedded NUL bytes as LF (`\n`)
 
--- Context-sensitive BMP blocks that cannot be detected solely by probing `"a" .. ch .. "a"`
--- (e.g. C1 controls, Hangul Jamo conjoining sequences, format/bidi controls, specials).
--- Note: combining marks, Variation Selectors (U+FE00..FE0F), and BOM (U+FEFF) are already caught
--- by the `"a" .. ch .. "a"` width check in `M.learn`.
-local C1_CTRL_END = 0x00A0 -- U+0080..U+009F: C1 controls (display depends on 'isprint')
-local HANGUL_JAMO_MIN = 0x1100 -- U+1100..U+11FF: Hangul Jamo (L/V/T conjoin across codepoints)
+-- Unicode BMP ranges excluded from caching (see `is_cacheable_bmp` for why each range is unsafe).
+local C1_CTRL_END = 0x00A0
+local HANGUL_JAMO_MIN = 0x1100
 local HANGUL_JAMO_MAX = 0x11FF
-local GEN_PUNCT_MIN = 0x2000 -- U+2000..U+206F: General Punctuation (ZWJ/ZWNJ, bidi/format controls)
+local GEN_PUNCT_MIN = 0x2000
 local GEN_PUNCT_MAX = 0x206F
-local HANGUL_EXT_A_MIN = 0xA960 -- U+A960..U+A97F: Hangul Jamo Extended-A
+local HANGUL_EXT_A_MIN = 0xA960
 local HANGUL_EXT_A_MAX = 0xA97F
-local HANGUL_EXT_B_MIN = 0xD7B0 -- U+D7B0..U+D7FF: Hangul Jamo Extended-B
+local HANGUL_EXT_B_MIN = 0xD7B0
 local HANGUL_EXT_B_MAX = 0xD7FF
-local SPECIALS_MIN = 0xFFF0 -- U+FFF0..U+FFFF: Specials (annotations, replacement char)
+local SPECIALS_MIN = 0xFFF0
 
 local M = {}
 
-local cw = ffi.new("uint8_t[?]", BMP_SIZE)
-M.table = cw
+local width_cache = ffi.new("uint8_t[?]", BMP_SIZE)
+M.table = width_cache
 
 local last_ambiwidth = nil
 local last_isprint = nil
 local last_emoji = nil
 
---- Check whether a BMP codepoint lies outside known context-sensitive Unicode blocks.
----@param cp integer
+--- Check whether a BMP codepoint can safely be cached as a fixed standalone cell width.
+--- Note: combining marks, Variation Selectors (U+FE00..FE0F), and BOM (U+FEFF) are already
+--- caught by the `"a" .. ch .. "a"` width check in `M.learn`. The blocks below must be excluded
+--- explicitly because their width or joining behavior depends on neighboring non-ASCII characters
+--- or control-character formatting, which probing next to `'a'` does not trigger.
+---@param codepoint integer
 ---@return boolean
-local function is_cacheable_bmp(cp)
-  return cp >= C1_CTRL_END
-    and not (cp >= HANGUL_JAMO_MIN and cp <= HANGUL_JAMO_MAX)
-    and not (cp >= GEN_PUNCT_MIN and cp <= GEN_PUNCT_MAX)
-    and not (cp >= HANGUL_EXT_A_MIN and cp <= HANGUL_EXT_A_MAX)
-    and not (cp >= HANGUL_EXT_B_MIN and cp <= HANGUL_EXT_B_MAX)
-    and cp < SPECIALS_MIN
+local function is_cacheable_bmp(codepoint)
+  -- U+0080..U+009F (C1 control characters): rendered as `<80>`..`<9f>` depending on `'isprint'`,
+  -- rather than a normal printable glyph with a stable standalone cell width.
+  if codepoint < C1_CTRL_END then
+    return false
+  end
+  -- U+1100..U+11FF, U+A960..U+A97F, U+D7B0..U+D7FF (Hangul Jamo & Extended-A/B):
+  -- L/V/T jamo conjoin with adjacent jamo into a single syllable cell, which probing next to `'a'` misses.
+  if
+    (codepoint >= HANGUL_JAMO_MIN and codepoint <= HANGUL_JAMO_MAX)
+    or (codepoint >= HANGUL_EXT_A_MIN and codepoint <= HANGUL_EXT_A_MAX)
+    or (codepoint >= HANGUL_EXT_B_MIN and codepoint <= HANGUL_EXT_B_MAX)
+  then
+    return false
+  end
+  -- U+2000..U+206F (General Punctuation): contains joiners and bidi/format controls
+  -- (e.g. ZWJ U+200D, ZWNJ U+200C, LRM/RLM) that can merge or alter neighboring glyph clusters.
+  if codepoint >= GEN_PUNCT_MIN and codepoint <= GEN_PUNCT_MAX then
+    return false
+  end
+  -- U+FFF0..U+FFFF (Specials): interlinear annotation controls, object replacement, and
+  -- non-character sentinels whose display representation is context/editor dependent.
+  if codepoint >= SPECIALS_MIN then
+    return false
+  end
+  return true
 end
 
 --- Reset the BMP codepoint width cache (e.g. at buffer parse start or option change).
 function M.reset()
-  ffi.fill(cw, BMP_SIZE, CACHE_EMPTY)
+  ffi.fill(width_cache, BMP_SIZE, CACHE_EMPTY)
   last_ambiwidth = vim.o.ambiwidth
   last_isprint = vim.o.isprint
   last_emoji = vim.o.emoji
@@ -85,7 +105,7 @@ end
 function M.sync_options()
   local aw, ip, em = vim.o.ambiwidth, vim.o.isprint, vim.o.emoji
   if aw ~= last_ambiwidth or ip ~= last_isprint or em ~= last_emoji then
-    ffi.fill(cw, BMP_SIZE, CACHE_EMPTY)
+    ffi.fill(width_cache, BMP_SIZE, CACHE_EMPTY)
     last_ambiwidth = aw
     last_isprint = ip
     last_emoji = em
@@ -95,22 +115,22 @@ end
 --- Learn a BMP codepoint's display width safely via `vim.api.nvim_strwidth`.
 --- Sandwiches the codepoint between neutral ASCII bytes (`"a" .. ch .. "a"`) to reject
 --- combining marks that attach to a preceding or following character.
----@param cp integer BMP codepoint in `[0x80, 0xFFFF]`
+---@param codepoint integer BMP codepoint in `[0x80, 0xFFFF]`
 ---@param p ffi.cdata* const uint8_t*
 ---@param idx integer byte index in `p`
 ---@param len integer UTF-8 byte length (2 or 3)
 ---@return integer encoded `CACHE_UNSAFE` or `cells + CACHE_WIDTH_BIAS`
-function M.learn(cp, p, idx, len)
-  local v = CACHE_UNSAFE
-  if is_cacheable_bmp(cp) then
+function M.learn(codepoint, p, idx, len)
+  local encoded = CACHE_UNSAFE
+  if is_cacheable_bmp(codepoint) then
     local ch = ffi.string(p + idx, len)
     local cells = nvim_strwidth(ch)
     if cells > 0 and cells <= MAX_SAFE_CELLS and nvim_strwidth("a" .. ch .. "a") == cells + 2 then
-      v = cells + CACHE_WIDTH_BIAS
+      encoded = cells + CACHE_WIDTH_BIAS
     end
   end
-  cw[cp] = v
-  return v
+  width_cache[codepoint] = encoded
+  return encoded
 end
 
 --- Tier 2 fallback: exact Neovim display width via `nvim_strwidth` (or `strdisplaywidth` if tabbed).
@@ -165,18 +185,18 @@ function M.field_width_ptr(p, s, e, from_memline)
       w = w + 1
       i = i + 1
     else
-      local cp, len = decode_bmp(p, i, e)
-      if not cp then
+      local codepoint, len = decode_bmp(p, i, e)
+      if not codepoint then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      local v = cw[cp]
-      if v == CACHE_EMPTY then
-        v = M.learn(cp, p, i, len)
+      local cached = width_cache[codepoint]
+      if cached == CACHE_EMPTY then
+        cached = M.learn(codepoint, p, i, len)
       end
-      if v == CACHE_UNSAFE then
+      if cached == CACHE_UNSAFE then
         return M.slow_width_ptr(p, s, e, from_memline)
       end
-      w = w + v - CACHE_WIDTH_BIAS
+      w = w + cached - CACHE_WIDTH_BIAS
       i = i + len
     end
   end
@@ -192,10 +212,10 @@ function M.prewarm_ptr(p, n)
     if p[i] < ASCII_LIMIT then
       i = i + 1
     else
-      local cp, len = decode_bmp(p, i, n)
-      if cp then
-        if cw[cp] == CACHE_EMPTY then
-          M.learn(cp, p, i, len)
+      local codepoint, len = decode_bmp(p, i, n)
+      if codepoint then
+        if width_cache[codepoint] == CACHE_EMPTY then
+          M.learn(codepoint, p, i, len)
         end
         i = i + len
       else
