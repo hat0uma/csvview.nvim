@@ -83,11 +83,10 @@ M.JOB_CDEF = [[
 ]]
 
 --- Upvalue-free worker factory executed once per worker thread by `WorkerPool`.
---- Returns a per-job handler `process(job)` that performs:
+--- Returns a per-job handler `process(job)` organized into three clear responsibilities:
 ---   1. Start-State Oracle (`csvview.scan_oracle`)
----   2. 1-pass single-line & in-block multiline CSV scanning
----   3. Tier-1 BMP UTF-8 display width lookup from the shared read-only width table
----   4. Per-block `bmax` / `holders` aggregation and per-line `slow_rows` tracking
+---   2. Unified CSV line scanner (`scan_line` / `scan_multiline_record`)
+---   3. Per-worker block accumulator (`begin_job` / `write_row` / `fold_row_widths` / `finish_job`)
 ---@param ffi_t table Worker-local `ffi` module
 ---@return fun(job: CsvView.ScanJob)
 function M.create_handler(ffi_t)
@@ -128,29 +127,161 @@ function M.create_handler(ffi_t)
   local cls = ffi_t.new("uint8_t[256]")
   local last_d, last_q = -1, -1
 
-  --- Record a row's structural metadata into the job's output arrays.
+  -- Reusable per-worker scratch buffers for scanned field widths and multiline line counts.
+  local w_cap = 256
+  local w_buf = ffi_t.new("int32_t[?]", w_cap)
+  local ml_nf = ffi_t.new("uint32_t[?]", 1024)
+
+  ---@param need integer
+  local function ensure_wbuf(need)
+    if need > w_cap then
+      while need > w_cap do
+        w_cap = w_cap * 2
+      end
+      local grown = ffi_t.new("int32_t[?]", w_cap)
+      ffi_t.copy(grown, w_buf, ffi_t.sizeof(w_buf))
+      w_buf = grown
+    end
+  end
+
+  ------------------------------------------------------------------------------
+  -- Block Accumulator (owned exclusively by this worker VM; 1 job at a time)
+  ------------------------------------------------------------------------------
+  local cur_job ---@type CsvView.ScanJob
+  local cur_bmax ---@type ffi.cdata*
+  local cur_bmax_cap = 0
+  local cur_holders ---@type ffi.cdata*
+  local cur_slow_rows ---@type ffi.cdata*
+  local cur_nc = 0
+  local cur_slow_count = 0
+  local cur_oom = 0
+
   ---@param job CsvView.ScanJob
+  local function begin_job(job)
+    cur_job = job
+    cur_bmax = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
+    cur_bmax_cap = job.bmax_cap
+    cur_holders = job.holders
+    cur_slow_rows = job.slow_rows
+    cur_nc = 0
+    cur_slow_count = 0
+    cur_oom = 0
+
+    for c = 0, cur_bmax_cap - 1 do
+      cur_bmax[c] = -1
+    end
+    for w = 0, 31 do
+      cur_holders[w] = 0
+    end
+  end
+
+  ---@param need integer 0-based column index that must be addressable
+  ---@return boolean ok
+  local function grow_bmax(need)
+    local cap = cur_bmax_cap
+    local ncap = cap > 0 and cap or 64
+    while ncap <= need do
+      ncap = ncap * 2
+    end
+    local old_ptr = ffi_t.cast("void *", ffi_t.cast("uintptr_t", cur_job.bmax_ptr))
+    local new_ptr = C_t.realloc(old_ptr, ncap * 4)
+    if new_ptr == nil then
+      cur_oom = 1
+      return false
+    end
+    local typed = ffi_t.cast("int32_t *", new_ptr)
+    for c = cap, ncap - 1 do
+      typed[c] = -1
+    end
+    cur_job.bmax_ptr = ffi_t.cast("uint64_t", ffi_t.cast("uintptr_t", new_ptr))
+    cur_job.bmax_cap = ncap
+    cur_bmax = typed
+    cur_bmax_cap = ncap
+    return true
+  end
+
+  --- Record a row's structural metadata into the active job's output arrays.
   ---@param row integer
   ---@param kind integer
   ---@param nf integer
   ---@param aux integer
   ---@param skipped integer
   ---@param flags integer
-  local function write_row(job, row, kind, nf, aux, skipped, flags)
-    job.kind[row] = kind
-    job.nf[row] = nf
-    job.aux[row] = aux
-    job.skipped[row] = skipped
-    job.flags[row] = flags
+  local function write_row(row, kind, nf, aux, skipped, flags)
+    cur_job.kind[row] = kind
+    cur_job.nf[row] = nf
+    cur_job.aux[row] = aux
+    cur_job.skipped[row] = skipped
+    cur_job.flags[row] = flags
   end
 
-  --- Mark `row` (0-based within block) in the 1024-bit holder bitset.
-  ---@param holders ffi.cdata*
-  ---@param row integer
-  local function mark_holder(holders, row)
-    local wi = rshift(row, 5)
-    holders[wi] = bor(holders[wi], lshift(1, band(row, 31)))
+  --- Fold `nf` pre-scanned field widths from `w_buf[w_off .. w_off+nf-1]` into `cur_bmax`,
+  --- updating `cur_nc`, `cur_holders`, and `cur_slow_rows`. Returns `false` on OOM.
+  ---@param row integer 0-based row index within block
+  ---@param col_offset integer 0-based starting column index
+  ---@param w_off integer 0-based starting offset inside `w_buf`
+  ---@param nf integer number of fields on this row
+  ---@return boolean ok
+  local function fold_row_widths(row, col_offset, w_off, nf)
+    if nf <= 0 then
+      return true
+    end
+    local max_col = col_offset + nf
+    if max_col > cur_bmax_cap and not grow_bmax(max_col - 1) then
+      return false
+    end
+    if max_col > cur_nc then
+      cur_nc = max_col
+    end
+    local bmax = cur_bmax
+    local is_holder = false
+    local is_slow = false
+    for j = 0, nf - 1 do
+      local w = w_buf[w_off + j]
+      if w >= 0 then
+        local cur = bmax[col_offset + j]
+        if w >= cur then
+          if w > cur then
+            bmax[col_offset + j] = w
+          end
+          is_holder = true
+        end
+      else
+        is_slow = true
+      end
+    end
+    if is_holder then
+      local wi = rshift(row, 5)
+      cur_holders[wi] = bor(cur_holders[wi], lshift(1, band(row, 31)))
+    end
+    if is_slow then
+      cur_slow_rows[cur_slow_count] = row
+      cur_slow_count = cur_slow_count + 1
+    end
+    return true
   end
+
+  ---@param uniform integer
+  ---@param uniform_nf integer
+  ---@param spec_inq integer
+  ---@param end_inq integer
+  ---@param prefix_rows integer
+  ---@param suffix_start integer
+  local function finish_job(uniform, uniform_nf, spec_inq, end_inq, prefix_rows, suffix_start)
+    cur_job.nc = cur_nc
+    cur_job.uniform = (uniform ~= 0 and uniform_nf >= 0 and end_inq == 0) and 1 or 0
+    cur_job.uniform_nf = uniform_nf >= 0 and uniform_nf or 0
+    cur_job.spec_inq = spec_inq
+    cur_job.end_inq = end_inq
+    cur_job.prefix_rows = prefix_rows
+    cur_job.suffix_start = suffix_start
+    cur_job.slow_count = cur_slow_count
+    cur_job.oom = cur_oom
+  end
+
+  ------------------------------------------------------------------------------
+  -- CSV Line & Multiline Record Scanner
+  ------------------------------------------------------------------------------
 
   --- Compute Tier-1 BMP UTF-8 display width from the shared read-only `width_cache`.
   --- Worker threads cannot call Neovim's main-thread-only width APIs, so this table
@@ -188,47 +319,8 @@ function M.create_handler(ffi_t)
     return w
   end
 
-  ---@param job CsvView.ScanJob
-  ---@param need integer
-  ---@return ffi.cdata*? bmax
-  ---@return integer cap
-  local function grow_bmax(job, need)
-    local cap = job.bmax_cap
-    local ncap = cap > 0 and cap or 64
-    while ncap <= need do
-      ncap = ncap * 2
-    end
-    local old_ptr = ffi_t.cast("void *", ffi_t.cast("uintptr_t", job.bmax_ptr))
-    local new_ptr = C_t.realloc(old_ptr, ncap * 4)
-    if new_ptr == nil then
-      return nil, cap
-    end
-    local typed = ffi_t.cast("int32_t *", new_ptr)
-    for c = cap, ncap - 1 do
-      typed[c] = -1
-    end
-    job.bmax_ptr = ffi_t.cast("uint64_t", ffi_t.cast("uintptr_t", new_ptr))
-    job.bmax_cap = ncap
-    return typed, ncap
-  end
-
-  -- Reusable per-worker scratch arrays for continuation lines of multiline records.
-  local ml_cap = 256
-  local ml_w = ffi_t.new("int32_t[?]", ml_cap)
-  local ml_nf = ffi_t.new("uint32_t[?]", 1024)
-
-  ---@param need integer
-  local function ensure_ml(need)
-    if need > ml_cap then
-      while need > ml_cap do
-        ml_cap = ml_cap * 2
-      end
-      local gw = ffi_t.new("int32_t[?]", ml_cap)
-      ffi_t.copy(gw, ml_w, ffi_t.sizeof(ml_w))
-      ml_w = gw
-    end
-  end
-
+  --- Unified CSV line scanner for both single-line records and multiline continuation lines.
+  --- Writes each field's display width (or `-1` if slow) into `w_buf[w_off .. w_off+nf-1]`.
   ---@param width_cache ffi.cdata*
   ---@param data ffi.cdata*
   ---@param pos integer
@@ -238,7 +330,7 @@ function M.create_handler(ffi_t)
   ---@return integer nf
   ---@return boolean inq_out
   ---@return integer next_pos
-  local function scan_line_into_ml(width_cache, data, pos, q, inq, w_off)
+  local function scan_line(width_cache, data, pos, q, inq, w_off)
     local i = pos
     local s = pos
     local hi = false
@@ -267,10 +359,10 @@ function M.create_handler(ffi_t)
         end
       elseif k == CLS_DELIM then
         local idx = w_off + nf
-        if idx >= ml_cap then
-          ensure_ml(idx + 1)
+        if idx >= w_cap then
+          ensure_wbuf(idx + 1)
         end
-        ml_w[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
+        w_buf[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
         nf = nf + 1
         i = i + 1
         s = i
@@ -284,19 +376,18 @@ function M.create_handler(ffi_t)
       end
     end
     local idx = w_off + nf
-    if idx >= ml_cap then
-      ensure_ml(idx + 1)
+    if idx >= w_cap then
+      ensure_wbuf(idx + 1)
     end
-    ml_w[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
+    w_buf[idx] = hi and wide_worker(width_cache, data, s, i) or (i - s)
     nf = nf + 1
     return nf, inq, i + 1
   end
 
   --- Scan continuation lines of an open-quote multiline record starting at `rec_start`,
-  --- fold continuation widths into `bmax`, and commit metadata for all lines in the record.
-  --- If the record crosses past `nrows`, returns `crossed = true` without marking `rec_start`
-  --- in `holders`/`slow_rows` so the main-thread boundary reconciler can stitch it cleanly.
-  ---@param job CsvView.ScanJob
+  --- then commit metadata and fold widths for every line in the record.
+  --- If the record crosses past `nrows`, returns `crossed = true` without folding `rec_start`
+  --- so the main-thread boundary reconciler can stitch it without marking the block stale.
   ---@param width_cache ffi.cdata*
   ---@param data ffi.cdata*
   ---@param pos integer
@@ -305,42 +396,12 @@ function M.create_handler(ffi_t)
   ---@param nrows integer
   ---@param rec_start integer
   ---@param nf0 integer
-  ---@param is_holder boolean
-  ---@param row_slow boolean
-  ---@param bmax ffi.cdata*
-  ---@param bmax_cap integer
-  ---@param nc integer
-  ---@param slow_count integer
   ---@return integer next_row
   ---@return integer next_pos
-  ---@return ffi.cdata* bmax
-  ---@return integer bmax_cap
-  ---@return integer nc
-  ---@return integer slow_count
   ---@return boolean crossed
-  ---@return integer oom
-  local function scan_multiline_record(
-    job,
-    width_cache,
-    data,
-    pos,
-    q,
-    max_la,
-    nrows,
-    rec_start,
-    nf0,
-    is_holder,
-    row_slow,
-    bmax,
-    bmax_cap,
-    nc,
-    slow_count
-  )
-    local holders = job.holders
-    local slow_rows = job.slow_rows
-
+  local function scan_multiline_record(width_cache, data, pos, q, max_la, nrows, rec_start, nf0)
     ml_nf[0] = nf0
-    local w_used = 0
+    local w_used = nf0
     local rel = 0
     local terminated = true
     local crossed = false
@@ -355,7 +416,7 @@ function M.create_handler(ffi_t)
         break
       end
       rel = rel + 1
-      local nf_k, still_inq, np = scan_line_into_ml(width_cache, data, pos, q, true, w_used)
+      local nf_k, still_inq, np = scan_line(width_cache, data, pos, q, true, w_used)
       pos = np
       ml_nf[rel] = nf_k
       w_used = w_used + nf_k
@@ -365,68 +426,34 @@ function M.create_handler(ffi_t)
     end
 
     if crossed then
-      return rec_start, pos, bmax, bmax_cap, nc, slow_count, true, 0
+      return rec_start, pos, true
     end
 
-    -- Commit rec_start (widths already folded in caller; mark holder/slow now that record didn't cross)
-    if is_holder then
-      mark_holder(holders, rec_start)
-    end
-    if row_slow then
-      slow_rows[slow_count] = rec_start
-      slow_count = slow_count + 1
-    end
     local fl = terminated and TERM_FLAG or 0
-    write_row(job, rec_start, rel > 0 and ML_START_KIND or SINGLE_KIND, nf0, rel, 0, fl)
+    write_row(rec_start, rel > 0 and ML_START_KIND or SINGLE_KIND, nf0, rel, 0, fl)
+    if not fold_row_widths(rec_start, 0, 0, nf0) then
+      return rec_start + rel + 1, pos, false
+    end
 
-    local w_off = 0
+    local w_off = nf0
     local sk = nf0 > 1 and (nf0 - 1) or 0
     for k = 1, rel do
       local rcur = rec_start + k
       local rnf = ml_nf[k]
-      write_row(job, rcur, ML_CONT_KIND, rnf, k, sk, fl)
-      if rnf > 0 then
-        local max_col = sk + rnf
-        if max_col > bmax_cap then
-          local grown, new_cap = grow_bmax(job, max_col - 1)
-          if grown == nil then
-            return rec_start + rel + 1, pos, bmax, bmax_cap, nc, slow_count, false, 1
-          end
-          bmax, bmax_cap = grown, new_cap
-        end
-        if max_col > nc then
-          nc = max_col
-        end
-        local c_holder = false
-        local c_slow = false
-        for j = 0, rnf - 1 do
-          local w_val = ml_w[w_off + j]
-          if w_val >= 0 then
-            local c_cur = bmax[sk + j]
-            if w_val >= c_cur then
-              if w_val > c_cur then
-                bmax[sk + j] = w_val
-              end
-              c_holder = true
-            end
-          else
-            c_slow = true
-          end
-        end
-        if c_holder then
-          mark_holder(holders, rcur)
-        end
-        if c_slow then
-          slow_rows[slow_count] = rcur
-          slow_count = slow_count + 1
-        end
+      write_row(rcur, ML_CONT_KIND, rnf, k, sk, fl)
+      if not fold_row_widths(rcur, sk, w_off, rnf) then
+        return rec_start + rel + 1, pos, false
       end
       w_off = w_off + rnf
       sk = sk + (rnf > 1 and (rnf - 1) or 0)
     end
 
-    return rec_start + rel + 1, pos, bmax, bmax_cap, nc, slow_count, false, 0
+    return rec_start + rel + 1, pos, false
   end
+
+  ------------------------------------------------------------------------------
+  -- Job Handler
+  ------------------------------------------------------------------------------
 
   ---@param job CsvView.ScanJob
   return function(job)
@@ -438,8 +465,6 @@ function M.create_handler(ffi_t)
 
     local width_cache = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.cw_ptr))
     local data = ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.data_ptr))
-    local bmax = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
-    local bmax_cap = job.bmax_cap
     local cbuf = job.ncomments > 0 and ffi_t.cast("const uint8_t *", ffi_t.cast("uintptr_t", job.comment_ptr)) or nil
     local ncomments = job.ncomments
     local comment_lines = job.comment_lines
@@ -447,26 +472,16 @@ function M.create_handler(ffi_t)
     local nrows = job.nrows
     local max_la = job.max_lookahead
     local exp_cols = job.expected_ncols
-    local holders = job.holders
-    local slow_rows = job.slow_rows
 
-    for c = 0, bmax_cap - 1 do
-      bmax[c] = -1
-    end
-    for w = 0, 31 do
-      holders[w] = 0
-    end
+    begin_job(job)
 
     local spec_inq, row, pos =
       speculate_start(cls, data, nrows, start_lnum, comment_lines, cbuf, ncomments, q, max_la, exp_cols)
     local prefix_rows = row
     local suffix_start = nrows
     local end_inq = 0
-    local nc = 0
     local uniform = spec_inq == 0 and 1 or 0
     local uniform_nf = -1
-    local slow_count = 0
-    local oom = 0
 
     while row < nrows do
       local is_cmt = false
@@ -477,7 +492,7 @@ function M.create_handler(ffi_t)
       end
 
       if is_cmt then
-        write_row(job, row, COMMENT_KIND, 0, 0, 0, 0)
+        write_row(row, COMMENT_KIND, 0, 0, 0, 0)
         uniform = 0
         while data[pos] ~= 0 do
           pos = pos + 1
@@ -485,115 +500,18 @@ function M.create_handler(ffi_t)
         pos = pos + 1
         row = row + 1
       elseif data[pos] == 0 then
-        write_row(job, row, SINGLE_KIND, 0, 0, 0, TERM_FLAG)
+        write_row(row, SINGLE_KIND, 0, 0, 0, TERM_FLAG)
         uniform = 0
         pos = pos + 1
         row = row + 1
       else
-        -- Fast 1-pass inline scan for line `row` (avoids ml_w buffering for single-line rows).
-        local col = 0
-        local s = pos
-        local i = pos
-        local hi = false
-        local inq = false
-        local is_holder = false
-        local row_slow = false
-
-        while true do
-          local k = cls[data[i]]
-          while k == CLS_ASCII do
-            i = i + 1
-            k = cls[data[i]]
-          end
-          if k == CLS_END then
-            break
-          elseif inq then
-            if k == CLS_QUOTE then
-              if data[i + 1] == q then
-                i = i + 2
-              else
-                inq = false
-                i = i + 1
-              end
-            else
-              if k == CLS_WIDE then
-                hi = true
-              end
-              i = i + 1
-            end
-          elseif k == CLS_DELIM then
-            local w = hi and wide_worker(width_cache, data, s, i) or (i - s)
-            if col >= bmax_cap then
-              bmax, bmax_cap = grow_bmax(job, col)
-              if bmax == nil then
-                oom = 1
-                break
-              end
-            end
-            if w >= 0 then
-              local cur = bmax[col]
-              if w >= cur then
-                if w > cur then
-                  bmax[col] = w
-                end
-                is_holder = true
-              end
-            else
-              row_slow = true
-            end
-            col = col + 1
-            i = i + 1
-            s = i
-            hi = false
-          elseif k == CLS_QUOTE then
-            inq = true
-            i = i + 1
-          else
-            hi = true
-            i = i + 1
-          end
-        end
-
-        if oom ~= 0 then
-          break
-        end
-
-        -- Finalize last field on this line
-        local w = hi and wide_worker(width_cache, data, s, i) or (i - s)
-        if col >= bmax_cap then
-          bmax, bmax_cap = grow_bmax(job, col)
-          if bmax == nil then
-            oom = 1
-            break
-          end
-        end
-        if w >= 0 then
-          local cur = bmax[col]
-          if w >= cur then
-            if w > cur then
-              bmax[col] = w
-            end
-            is_holder = true
-          end
-        else
-          row_slow = true
-        end
-
-        local nf0 = col + 1
-        if nf0 > nc then
-          nc = nf0
-        end
-        pos = i + 1
-
+        local nf0, inq, next_pos = scan_line(width_cache, data, pos, q, false, 0)
+        pos = next_pos
         if not inq then
-          if is_holder then
-            mark_holder(holders, row)
+          if not fold_row_widths(row, 0, 0, nf0) then
+            break
           end
-          if row_slow then
-            slow_rows[slow_count] = row
-            slow_count = slow_count + 1
-          end
-          write_row(job, row, SINGLE_KIND, nf0, 0, 0, TERM_FLAG)
+          write_row(row, SINGLE_KIND, nf0, 0, 0, TERM_FLAG)
           if uniform_nf == -1 then
             uniform_nf = nf0
           elseif nf0 ~= uniform_nf then
@@ -603,44 +521,20 @@ function M.create_handler(ffi_t)
         else
           uniform = 0
           local crossed
-          row, pos, bmax, bmax_cap, nc, slow_count, crossed, oom = scan_multiline_record(
-            job,
-            width_cache,
-            data,
-            pos,
-            q,
-            max_la,
-            nrows,
-            row,
-            nf0,
-            is_holder,
-            row_slow,
-            bmax,
-            bmax_cap,
-            nc,
-            slow_count
-          )
+          row, pos, crossed = scan_multiline_record(width_cache, data, pos, q, max_la, nrows, row, nf0)
           if crossed then
             suffix_start = row
             end_inq = 1
             break
           end
-          if oom ~= 0 then
+          if cur_oom ~= 0 then
             break
           end
         end
       end
     end
 
-    job.nc = nc
-    job.uniform = (uniform ~= 0 and uniform_nf >= 0 and end_inq == 0) and 1 or 0
-    job.uniform_nf = uniform_nf >= 0 and uniform_nf or 0
-    job.spec_inq = spec_inq
-    job.end_inq = end_inq
-    job.prefix_rows = prefix_rows
-    job.suffix_start = suffix_start
-    job.slow_count = slow_count
-    job.oom = oom
+    finish_job(uniform, uniform_nf, spec_inq, end_inq, prefix_rows, suffix_start)
   end
 end
 
