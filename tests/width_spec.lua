@@ -29,18 +29,22 @@ local function ptr_width(str)
 end
 
 describe("width differential against Neovim public API", function()
-  local saved_ambiwidth, saved_emoji, saved_isprint
+  local saved_ambiwidth, saved_emoji, saved_isprint, saved_fillchars, saved_listchars
 
   before_each(function()
     saved_ambiwidth = vim.o.ambiwidth
     saved_emoji = vim.o.emoji
     saved_isprint = vim.o.isprint
+    saved_fillchars = vim.o.fillchars
+    saved_listchars = vim.o.listchars
   end)
 
   after_each(function()
     vim.o.ambiwidth = saved_ambiwidth
     vim.o.emoji = saved_emoji
     vim.o.isprint = saved_isprint
+    vim.o.fillchars = saved_fillchars
+    vim.o.listchars = saved_listchars
     width.reset()
   end)
 
@@ -143,5 +147,75 @@ describe("width differential against Neovim public API", function()
     assert.is_true(width.sync_options())
     assert.is_true(width.generation() > gen1)
     assert.equals(6, ptr_width("ΩΩΩ"))
+  end)
+
+  it("matches strdisplaywidth on seeded random mixed-script Unicode concatenations", function()
+    local atoms = {
+      "a",
+      "Z",
+      "0",
+      " ",
+      "é",
+      "Ω", -- ambiguous width
+      "─", -- box drawing (ambiguous)
+      "①", -- circled digit (ambiguous)
+      "日",
+      "か",
+      "ｶ", -- halfwidth katakana
+      "한", -- Hangul syllable
+      encode_utf8(0x1100), -- Hangul Jamo L
+      encode_utf8(0x1161), -- Hangul Jamo V
+      encode_utf8(0x11A8), -- Hangul Jamo T
+      encode_utf8(0x0301), -- combining acute accent
+      encode_utf8(0x3099), -- combining katakana-hiragana voiced sound mark
+      encode_utf8(0x0600), -- Arabic number sign (Prepend)
+      encode_utf8(0x0627), -- Arabic letter alef
+      encode_utf8(0x0915), -- Devanagari Ka
+      encode_utf8(0x094D), -- Devanagari virama
+      encode_utf8(0x200D), -- ZWJ
+      encode_utf8(0x200C), -- ZWNJ
+      encode_utf8(0xFE0F), -- VS16
+      encode_utf8(0x26A0), -- warning sign
+      "😀",
+      "👩",
+      "\t",
+      "\001",
+    }
+
+    for _, ambiwidth in ipairs({ "single", "double" }) do
+      vim.o.fillchars = ""
+      vim.o.listchars = ""
+      vim.o.ambiwidth = ambiwidth
+      width.reset()
+
+      local seed = ambiwidth == "single" and 314159 or 271828
+      local function rand(n)
+        seed = (seed * 48271) % 2147483647
+        return (seed % n) + 1
+      end
+
+      for case_idx = 1, 500 do
+        local parts = {}
+        local len = rand(12)
+        for j = 1, len do
+          parts[j] = atoms[rand(#atoms)]
+        end
+        local s = table.concat(parts)
+        local expected = vim.fn.strdisplaywidth(s, 0)
+        local actual = ptr_width(s)
+        if actual ~= expected then
+          error(
+            string.format(
+              "random mixed-script mismatch (ambiwidth=%s, case=%d, s=%s): expected=%d actual=%d",
+              ambiwidth,
+              case_idx,
+              vim.inspect(s),
+              expected,
+              actual
+            )
+          )
+        end
+      end
+    end
   end)
 end)
