@@ -237,9 +237,6 @@ end
 
 function Metrics:step(units, budget_ns)
   width_mod.sync_options()
-  local queue, store, parser = self._queue, self._store, self._parser
-  local bptr = self._parser.reader:buf_ptr()
-  local total_lines = store.nlines
 
   -- Notify only if a bulk parse genuinely runs for > 1 second.
   if self._bulk and self._started_at and not self._notified_slow then
@@ -249,6 +246,15 @@ function Metrics:step(units, budget_ns)
     end
   end
 
+  local queue, store, parser = self._queue, self._store, self._parser
+  local total_lines = parser.reader:line_count()
+  if total_lines ~= store.nlines then
+    -- A missed splice invalidates both pending ranges and committed rows.
+    -- Rebuild on the active job before either scanner reads memline.
+    self:compute_buffer()
+    return false
+  end
+  local bptr = parser.reader:buf_ptr()
   local remaining = math.max(1, units)
   if self._bulk and budget_ns and budget_ns > 0 then
     -- Bulk scans cover the whole buffer. Use the original size for the threshold:
@@ -489,6 +495,10 @@ end
 ---@return integer nf
 function Metrics:_segments(lnum, kind, bptr)
   if kind == nil then
+    -- Standalone queries do not have the renderer's bounds check.
+    if lnum > self._parser.reader:line_count() then
+      return self._parser._segs, 0
+    end
     width_mod.sync_options()
   end
   local width_gen = width_mod.generation()

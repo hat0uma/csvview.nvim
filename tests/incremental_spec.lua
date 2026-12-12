@@ -124,6 +124,54 @@ describe("incremental metrics", function()
     return lines
   end
 
+  for _, change in ipairs({ "insertion", "deletion" }) do
+    it("restarts a pending scan after a missed " .. change .. " without losing callbacks", function()
+      one_step_per_slice()
+      api.nvim_buf_set_lines(buf, 0, -1, false, numbered_lines())
+      -- No buffer attachment: simulate a splice that never reached Metrics:update.
+      local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
+      local calls = 0
+      local function done(err, flags)
+        assert.is_nil(err)
+        assert.same({ { s = 1, e = api.nvim_buf_line_count(buf) } }, flags.changed)
+        calls = calls + 1
+      end
+      metrics:compute_buffer(done)
+      local job = metrics._job
+      api.nvim_buf_set_lines(buf, 9, 10, false, { "new,10" })
+      metrics:update(9, 10, 10, done)
+      assert.is_true(metrics:is_dirty())
+      if change == "insertion" then
+        api.nvim_buf_set_lines(buf, 2, 2, false, { 'id,"two', 'lines",new' })
+      else
+        api.nvim_buf_set_lines(buf, 2, -1, false, { "last,field" })
+      end
+      metrics:flush()
+      assert.equals(job, metrics._job)
+      assert.equals(2, calls)
+      assert.is_false(metrics:is_dirty())
+      local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+      local fresh = Metrics:new(buf, opts, Parser.new(lines, opts.parser, '"', ","))
+      fresh:compute_buffer()
+      fresh:flush()
+      assert.same(snapshot(fresh), snapshot(metrics))
+      fresh:dispose()
+      metrics:dispose()
+    end)
+  end
+
+  it("ignores removed lines in standalone queries even when their segments are cached", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, numbered_lines())
+    local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
+    metrics:compute_buffer()
+    metrics:flush()
+    assert.equals(2, select(2, metrics:_segments(300)))
+    api.nvim_buf_set_lines(buf, 2, -1, false, {})
+    assert.equals(0, select(2, metrics:_segments(300)))
+    assert.equals(0, select(2, metrics:_segments(299)))
+    metrics:dispose()
+  end)
+
   it("handles two edits without yielding during an async parse", function()
     one_step_per_slice()
     local view = enable(numbered_lines())

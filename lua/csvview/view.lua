@@ -118,7 +118,7 @@ local function render_lines(self, top_lnum, bot_lnum, context)
   local max = math.max
   local min = math.min
 
-  for lnum = top_lnum, bot_lnum do
+  for lnum = top_lnum, min(bot_lnum, metrics._parser.reader:line_count()) do
     context.lnum, context.column_index = lnum, nil
     if not self:_already_rendered(lnum) then
       local kind, nf, skipped, terminated = metrics:line_info(lnum)
