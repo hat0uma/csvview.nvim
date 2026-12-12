@@ -4,39 +4,9 @@ local Parser = require("csvview.parser")
 local config = require("csvview.config")
 local csvview = require("csvview")
 local scheduler = require("csvview.scheduler")
-local strings = require("csvview.strings")
+local snapshot = require("tests.metrics_snapshot")
 local util = require("csvview.util")
 local views = require("csvview.view")
-
-local function snapshot(metrics, lines)
-  local state = { rows = {}, columns = {} }
-  for lnum = 1, metrics:row_count() do
-    local row = assert(metrics:row({ lnum = lnum }))
-    local info = { type = row.type, fields = {} }
-    if row.type == "multiline_start" or row.type == "multiline_continuation" then
-      info.terminated = row.terminated
-      info.end_loffset = row.end_loffset
-    end
-    if row.type == "multiline_continuation" then
-      info.start_loffset = row.start_loffset
-      info.skipped_ncol = row.skipped_ncol
-    end
-    local offset = row:col_offset()
-    for col = offset + 1, offset + row:field_count() do
-      local field = assert(row:field(col))
-      local endpos = field.offset + field.len
-      assert.equals(strings.display_width(lines[lnum], field.offset, endpos), field.display_width)
-      assert.equals(strings.is_number(lines[lnum], field.offset, endpos), field.is_number)
-      info.fields[col] = { field.offset, field.len, field.display_width, field.is_number }
-    end
-    state.rows[lnum] = info
-  end
-  for col = 1, metrics:column_count() do
-    local column = metrics:column(col)
-    state.columns[col] = column and column.max_width
-  end
-  return state
-end
 
 describe("incremental metrics", function()
   local buf, run, attach_observer
@@ -94,7 +64,7 @@ describe("incremental metrics", function()
     assert(vim.wait(2000, function()
       return parsed
     end))
-    assert.same(snapshot(fresh, lines), snapshot(view.metrics, lines), message)
+    assert.same(snapshot(fresh), snapshot(view.metrics), message)
   end
 
   it("matches a fresh parse after seeded line splices and quote splits and joins", function()
@@ -210,16 +180,14 @@ describe("incremental metrics", function()
 
   it("shrinks column widths and removes empty trailing columns", function()
     local view = enable({ "# first", "# second", "widest,large,tail", "smaller,value,", "next,xx" })
-    local column = view.metrics:column(1)
     local version = view.metrics:layout_version()
     api.nvim_buf_set_lines(buf, 2, 3, false, {})
     compare(view, "delete the widest trailing cell")
     assert.equals(0, view.metrics:column_width(3))
     api.nvim_buf_set_lines(buf, 2, 3, false, { "a,y" })
     compare(view, "shorten the widest remaining first cell and drop the empty column")
-    assert.equals(4, column.max_width)
-    assert.equals(4, column.max_row)
-    assert.is_nil(view.metrics:column(3))
+    assert.equals(4, view.metrics:column_width(1))
+    assert.is_nil(view.metrics:column_width(3))
     assert.is_true(view.metrics:layout_version() > version)
   end)
 
@@ -267,7 +235,7 @@ describe("incremental metrics", function()
     metrics:compute_buffer(done)
     metrics:flush()
     assert.equals(2, completed)
-    assert.equals(4, metrics:row_count())
+    assert.equals(4, metrics._store.nlines)
     assert.equals(6, metrics:column_width(1))
     metrics:dispose()
   end)
@@ -280,9 +248,10 @@ describe("incremental metrics", function()
     local metrics = Metrics:new(buf, opts, parser)
     metrics:compute_buffer()
     metrics:flush()
-    assert.same({ 0, 65535, 65535, false }, { metrics:field_bounds(1, 1) })
-    assert.same({ 65538, 65539, 1, true }, { metrics:field_bounds(1, 2) })
-    assert.same({ #line, #line, 0, false }, { metrics:field_bounds(1, 302) })
+    local fields = snapshot(metrics).rows[1].fields
+    assert.same({ 0, 65535, 65535, false }, fields[1])
+    assert.same({ 65538, 65539, 1, true }, fields[2])
+    assert.same({ #line, #line, 0, false }, fields[302])
     assert.equals(302, metrics:column_count())
     metrics:dispose()
   end)
@@ -355,8 +324,8 @@ describe("incremental metrics", function()
     csvview.disable(buf)
     assert.is_true(job:is_idle())
     vim.wait(30, function()
-      return view.metrics:row_count() > 0
+      return view.metrics._store.nlines > 0
     end)
-    assert.equals(0, view.metrics:row_count())
+    assert.equals(0, view.metrics._store.nlines)
   end)
 end)

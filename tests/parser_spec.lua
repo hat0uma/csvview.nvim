@@ -575,7 +575,7 @@ describe("CsvViewParser", function()
     it(case.it, function()
       local opts = config.get(case.opts)
       local bufnr = vim.api.nvim_create_buf(false, true)
-      local quote_char = util.resolve_quote_char(bufnr, opts)
+      local quote_char = util.resolve_quote_char(opts)
       local delimiter = util.resolve_delimiter(bufnr, opts, quote_char)
       local parser = CsvViewParser:new(bufnr, opts, quote_char, delimiter)
 

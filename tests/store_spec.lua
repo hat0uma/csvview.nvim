@@ -1,4 +1,3 @@
-local RowMapper = require("csvview.metrics_row_mapper")
 local Store = require("csvview.store")
 
 describe("compact line store", function()
@@ -17,7 +16,7 @@ describe("compact line store", function()
     local store = Store:new(1)
     local cap = Store.CAP
     store:insert_placeholders(1, cap * 2 + 3)
-    for i = 1, store:count() do
+    for i = 1, store.nlines do
       local block, slot = store:commit_structure(i, Store.SINGLE, 0, 0, true, i)
       if i == cap / 2 + 2 then
         Store.holder_set(block, slot)
@@ -52,8 +51,8 @@ describe("compact line store", function()
     store:remove(1, cap * 2)
     local _, nf_back = store:line(split)
     assert.equals(split, nf_back)
-    store:remove(1, store:count())
-    assert.equals(0, store:count())
+    store:remove(1, store.nlines)
+    assert.equals(0, store.nlines)
     assert.equals(0, #store.blocks)
     assert.is_nil(store:locate(1))
   end)
@@ -81,7 +80,6 @@ describe("compact line store", function()
     store:commit_structure(1, Store.COMMENT, 0, 0, false, 0)
     assert.is_true(b1.stale)
     assert.is_false(Store.holder_get(b1, 0))
-    assert.equals(1, store.ncomment)
 
     -- Resetting block maxima clears stale, holders, and bnc
     Store.reset_block_bmax(b1)
@@ -92,7 +90,6 @@ describe("compact line store", function()
     store:remove(1, 20)
     assert.equals(1, #store.blocks)
     assert.equals(25, store.blocks[1].bmax[0])
-    assert.equals(0, store.ncomment)
   end)
 
   it("commits uniform blocks, non-uniform row blocks, folds widths, and resets blocks cleanly", function()
@@ -132,7 +129,6 @@ describe("compact line store", function()
     local kind_arr = ffi.new("uint8_t[4]", Store.SINGLE, Store.COMMENT, Store.ML_CONT, Store.SINGLE)
     local flag_arr = ffi.new("uint8_t[4]", 0, 0, Store.TERMINATED, 0)
     store:commit_block_rows(2, 1, 3, nf_arr, aux_arr, skip_arr, kind_arr, flag_arr, col_max, 2, holders)
-    assert.equals(1, store.ncomment)
     assert.equals(1, store.ncont)
     local _, _, _, _, fl0 = store:line(Store.CAP + 1)
     assert.equals(Store.PLACEHOLDER, fl0)
@@ -147,7 +143,6 @@ describe("compact line store", function()
     store:reset_block(2)
     assert.is_false(store.blocks[2].stale)
     assert.is_true(store.blocks[2].all_placeholder)
-    assert.equals(0, store.ncomment)
     assert.equals(0, store.ncont)
     assert.equals(0, store.blocks[2].bnc)
   end)
@@ -157,17 +152,16 @@ describe("row mapper", function()
   it("maps single-line rows without consulting blocks or prefixes", function()
     local store = Store:new(1)
     store:insert_placeholders(1, Store.CAP * 2)
-    local mapper = RowMapper:new(store)
     store.locate = function()
       error("the identity path should not locate a block")
     end
     store.prefixes = store.locate
-    for _, i in ipairs({ 1, Store.CAP, Store.CAP + 1, store:count() }) do
-      assert.equals(i, mapper:physical_to_logical(i))
-      assert.equals(i, mapper:logical_to_physical(i))
+    for _, i in ipairs({ 1, Store.CAP, Store.CAP + 1, store.nlines }) do
+      assert.equals(i, store:physical_to_logical(i))
+      assert.equals(i, store:logical_to_physical(i))
     end
-    assert.is_nil(mapper:physical_to_logical(store:count() + 1))
-    assert.is_nil(mapper:logical_to_physical(store:count() + 1))
+    assert.is_nil(store:physical_to_logical(store.nlines + 1))
+    assert.is_nil(store:logical_to_physical(store.nlines + 1))
   end)
 
   it("maps across blocks of comments and continuations before and after a splice", function()
@@ -175,7 +169,6 @@ describe("row mapper", function()
     local cap = Store.CAP
     local n = cap * 4 + 3
     store:insert_placeholders(1, n)
-    local mapper = RowMapper:new(store)
     local first, last = cap - 1, cap * 2 + 3
     for i = first, last do
       local kind = i == first and Store.ML_START or Store.ML_CONT
@@ -187,24 +180,17 @@ describe("row mapper", function()
     end
 
     local function check()
-      local logical, data_row = 0, 0
-      for i = 1, store:count() do
+      local logical = 0
+      for i = 1, store.nlines do
         local kind = store:line(i)
         if kind ~= Store.ML_CONT then
           logical = logical + 1
-          assert.equals(i, mapper:logical_to_physical(logical))
-          if kind ~= Store.COMMENT then
-            data_row = data_row + 1
-            assert.equals(i, mapper:logical_to_physical(data_row, true))
-          end
+          assert.equals(i, store:logical_to_physical(logical))
         else
-          assert.same({ first, last }, { mapper:get_logical_row_range(i) })
+          assert.same({ first, last }, { store:record_range(i) })
         end
-        assert.equals(logical, mapper:physical_to_logical(i))
+        assert.equals(logical, store:physical_to_logical(i))
       end
-      assert.equals("multiline_start", mapper:get_row_by_row_idx(first).type)
-      assert.equals("singleline", mapper:get_row_by_row_idx(data_row).type)
-      assert.is_nil(mapper:get_row_by_row_idx(data_row + 1))
     end
 
     check()

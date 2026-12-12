@@ -1,5 +1,3 @@
-local RowMapper = require("csvview.metrics_row_mapper")
-local RowRef = require("csvview.metrics_row")
 local Scanner = require("csvview.scan")
 local Store = require("csvview.store")
 local bit = require("bit")
@@ -13,28 +11,6 @@ local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
 local BULK_BATCH_LINES = Store.CAP
 local PARALLEL_SLICE_LINES = Store.CAP * 256
-
-local function find_max_row(metrics, col, width)
-  local store = metrics._store
-  local lnum = 1
-  for _, block in ipairs(store.blocks) do
-    local bn = block.n
-    if block.bnc >= col and block.bmax and block.bmax[col - 1] >= width then
-      for i = 0, bn - 1 do
-        local cur = lnum + i
-        local _, nf, skipped = store:line(cur)
-        local local_col = col - skipped
-        if local_col > 0 and local_col <= nf then
-          local segs, seg_count = metrics:_segments(cur)
-          if local_col <= seg_count and segs[local_col - 1].display_width == width then
-            return cur
-          end
-        end
-      end
-    end
-    lnum = lnum + bn
-  end
-end
 
 ---@class CsvView.Metrics
 local Metrics = {
@@ -56,7 +32,6 @@ function Metrics:new(bufnr, opts, parser)
     _col_max = {},
     _ncols = 0,
     _layout_version = 0,
-    _col_views = {},
     _seg_gen = 0,
     _seg_lnum = nil,
     _seg_cache_gen = -1,
@@ -64,7 +39,6 @@ function Metrics:new(bufnr, opts, parser)
     _seg_buf = nil,
     _seg_nf = 0,
   }, self)
-  obj._mapper = RowMapper:new(store, obj)
   return obj
 end
 
@@ -142,7 +116,6 @@ function Metrics:compute_buffer(on_end)
   self._store:reset(nlines)
   self._col_max = {}
   self._ncols = 0
-  self._col_views = {}
   self._seg_gen = self._seg_gen + 1
   self._queue = nlines > 0 and { { s = 1, e = nlines } } or {}
   self._changed = {}
@@ -417,16 +390,6 @@ function Metrics:_recompute_globals()
   self._col_max = new_max
   self._ncols = ncols
 
-  local views = self._col_views
-  for c, facade in pairs(views) do
-    local w = new_max[c]
-    if w == nil or c > ncols then
-      views[c] = nil
-    else
-      facade.max_width = w
-    end
-  end
-
   local before_max = self._before_max
   local before_ncols = self._before_ncols or 0
   local widths_changed = ncols ~= before_ncols
@@ -508,7 +471,6 @@ function Metrics:clear()
   end
   self._col_max = {}
   self._ncols = 0
-  self._col_views = {}
   self._retained_widths = nil
   self._open_quote_candidate = nil
   self._seg_gen = self._seg_gen + 1
@@ -531,69 +493,32 @@ end
 
 --- On-demand segment parsing for a single line, with 1-entry generation-keyed cache.
 ---@param lnum integer
+---@param kind? integer Pass with bptr when width options have already been synced.
+---@param bptr? ffi.cdata*
 ---@return ffi.cdata* segs
 ---@return integer nf
-function Metrics:_segments(lnum)
-  width_mod.sync_options()
+function Metrics:_segments(lnum, kind, bptr)
+  if kind == nil then
+    width_mod.sync_options()
+  end
   local width_gen = width_mod.generation()
   if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
     return self._seg_buf, self._seg_nf
   end
-  local kind = self._store:line(lnum)
-  if not kind then
-    return self._scanner._segs, 0
-  end
-  local bptr = self:_get_bptr()
-  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
-  self._seg_lnum = lnum
-  self._seg_cache_gen = self._seg_gen
-  self._seg_width_gen = width_gen
-  self._seg_buf = segs
-  self._seg_nf = nf
-  return segs, nf
-end
-
---- Fast-path segment parsing when caller already synced width options and resolved `kind` & `bptr`.
----@param lnum integer
----@param kind integer
----@param bptr ffi.cdata*?
----@return ffi.cdata* segs
----@return integer nf
-function Metrics:_segments_fast(lnum, kind, bptr)
-  local width_gen = width_mod.generation()
-  if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
-    return self._seg_buf, self._seg_nf
-  end
-  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
-  self._seg_lnum = lnum
-  self._seg_cache_gen = self._seg_gen
-  self._seg_width_gen = width_gen
-  self._seg_buf = segs
-  self._seg_nf = nf
-  return segs, nf
-end
-
----@class CsvView.Metrics.RowGetOpts
----@field lnum integer?
----@field row_idx integer?
-
----@param opts CsvView.Metrics.RowGetOpts
----@return CsvView.Metrics.Row?
-function Metrics:row(opts)
-  assert(opts, "opts is required")
-  assert(opts.lnum or opts.row_idx, "opts.lnum or opts.row_idx is required")
-  assert(not (opts.lnum and opts.row_idx), "opts.lnum and opts.row_idx are mutually exclusive")
-  if opts.lnum then
-    if self._store:locate(opts.lnum) then
-      return RowRef:new(self._store, opts.lnum, self)
+  if kind == nil then
+    kind = self._store:line(lnum)
+    if not kind then
+      return self._scanner._segs, 0
     end
-  else
-    return self._mapper:get_row_by_row_idx(opts.row_idx)
+    bptr = self:_get_bptr()
   end
-end
-
-function Metrics:row_count()
-  return self._store.nlines
+  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
+  self._seg_lnum = lnum
+  self._seg_cache_gen = self._seg_gen
+  self._seg_width_gen = width_gen
+  self._seg_buf = segs
+  self._seg_nf = nf
+  return segs, nf
 end
 
 function Metrics:line_info(lnum)
@@ -601,22 +526,6 @@ function Metrics:line_info(lnum)
   if kind then
     return kind, nf, skipped, band(flags, TERMINATED) ~= 0, aux
   end
-end
-
-function Metrics:field_bounds(lnum, i)
-  if i < 1 or i % 1 ~= 0 then
-    return nil
-  end
-  local kind, nf = self._store:line(lnum)
-  if not kind or i > nf then
-    return nil
-  end
-  local segs, count = self:_segments(lnum)
-  if i > count then
-    return nil
-  end
-  local seg = segs[i - 1]
-  return seg.offset, seg.end_offset, seg.display_width, seg.is_number ~= 0
 end
 
 function Metrics:column_width(col)
@@ -627,63 +536,9 @@ function Metrics:layout_version()
   return self._layout_version
 end
 
----@class CsvView.Metrics.Column
----@field max_width integer
----@field max_row integer
----@field dirty boolean
-
-local column_mt = {
-  __index = function(column, key)
-    if key == "max_row" then
-      return find_max_row(column.metrics, column.index, column.max_width)
-    end
-  end,
-}
-
----@return CsvView.Metrics.Column?
-function Metrics:column(col)
-  local width = self:column_width(col)
-  if width == nil then
-    return nil
-  end
-  local views = self._col_views
-  local facade = views[col]
-  if not facade then
-    facade = setmetatable({ max_width = width, dirty = false, metrics = self, index = col }, column_mt)
-    views[col] = facade
-  end
-  return facade
-end
-
 function Metrics:retained_widths()
   return self._retained_widths
 end
-
-function Metrics:get_logical_row_range(lnum)
-  return self._mapper:get_logical_row_range(lnum)
-end
-
-function Metrics:get_logical_row_idx(lnum)
-  return self._mapper:physical_to_logical(lnum)
-end
-
-function Metrics:get_physical_line_number(row_idx)
-  return self._mapper:logical_to_physical(row_idx)
-end
-
-function Metrics:get_logical_row_fields(opts)
-  local lnum = opts.lnum or self:get_physical_line_number(opts.row_idx)
-  if not lnum then
-    error(string.format("Invalid lnum or row_idx: lnum=%s, row_idx=%s", opts.lnum, opts.row_idx))
-  end
-  return self._mapper:get_logical_row_fields(lnum)
-end
-
-function Metrics:get_logical_field_by_offet(lnum, offset)
-  return self._mapper:get_logical_field_by_offset(lnum, offset)
-end
-
-Metrics.get_logical_field_by_offset = Metrics.get_logical_field_by_offet
 
 function Metrics:column_count()
   return self._ncols

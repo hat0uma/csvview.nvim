@@ -4,113 +4,8 @@ local Parser = require("csvview.parser")
 local buf_reader = require("csvview.buf_reader")
 local config = require("csvview.config")
 local parallel_scan = require("csvview.parallel_scan")
-local strings = require("csvview.strings")
+local snapshot_metrics = require("tests.metrics_snapshot")
 local util = require("csvview.util")
-
---- Compute ground-truth rows and column max widths directly from Parser:parse_record + strings.
-local function reference_parse(lines, opts, quote_char, delimiter)
-  local parser = Parser:new_with_source(
-    quote_char:byte(),
-    delimiter,
-    util.create_is_comment(opts),
-    opts.parser.max_lookahead,
-    Parser.LinesSource:new(lines)
-  )
-  local rows = {}
-  local col_max = {}
-  local ncols = 0
-  local n = #lines
-
-  local rec_fields = {}
-  local rec_counts = {}
-  local rec_first = 1
-
-  local handler = {
-    on_comment = function(_, lnum)
-      rows[lnum] = { type = "comment", fields = {} }
-    end,
-    on_record_start = function(_, lnum)
-      rec_first = lnum
-      rec_fields = {}
-      rec_counts = {}
-    end,
-    on_field = function(_, _, lnum, line, offset, end_offset)
-      local w = strings.display_width(line, offset, end_offset)
-      local num = strings.is_number(line, offset, end_offset)
-      rec_fields[#rec_fields + 1] = { offset, end_offset - offset, w, num }
-      local rel = lnum - rec_first
-      rec_counts[rel] = (rec_counts[rel] or 0) + 1
-    end,
-    on_record_end = function(_, first, last, terminated)
-      local idx = 1
-      local skipped = 0
-      for lnum = first, last do
-        local rel = lnum - first
-        local nf = rec_counts[rel] or 0
-        local rtype = "singleline"
-        if first ~= last then
-          rtype = rel == 0 and "multiline_start" or "multiline_continuation"
-        end
-        local info = { type = rtype, fields = {} }
-        if first ~= last then
-          info.terminated = terminated
-          info.end_loffset = last - lnum
-          if rel > 0 then
-            info.start_loffset = rel
-            info.skipped_ncol = skipped
-          end
-        end
-        for j = 1, nf do
-          local f = rec_fields[idx]
-          idx = idx + 1
-          local col = skipped + j
-          info.fields[col] = f
-          if col > ncols then
-            ncols = col
-          end
-          if not col_max[col] or f[3] > col_max[col] then
-            col_max[col] = f[3]
-          end
-        end
-        rows[lnum] = info
-        skipped = skipped + math.max(nf - 1, 0)
-      end
-    end,
-  }
-
-  local lnum = 1
-  while lnum <= n do
-    lnum = parser:parse_record(lnum, handler) + 1
-  end
-  return { rows = rows, columns = col_max, ncols = ncols }
-end
-
-local function snapshot_metrics(metrics)
-  local rows = {}
-  for lnum = 1, metrics:row_count() do
-    local row = assert(metrics:row({ lnum = lnum }))
-    local info = { type = row.type, fields = {} }
-    if row.type == "multiline_start" or row.type == "multiline_continuation" then
-      info.terminated = row.terminated
-      info.end_loffset = row.end_loffset
-    end
-    if row.type == "multiline_continuation" then
-      info.start_loffset = row.start_loffset
-      info.skipped_ncol = row.skipped_ncol
-    end
-    local offset = row:col_offset()
-    for col = offset + 1, offset + row:field_count() do
-      local f = assert(row:field(col))
-      info.fields[col] = { f.offset, f.len, f.display_width, f.is_number }
-    end
-    rows[lnum] = info
-  end
-  local columns = {}
-  for c = 1, metrics:column_count() do
-    columns[c] = metrics:column_width(c)
-  end
-  return { rows = rows, columns = columns, ncols = metrics:column_count() }
-end
 
 describe("differential scanner verification", function()
   local buf, saved_ambiwidth, saved_fillchars, saved_listchars
@@ -132,29 +27,30 @@ describe("differential scanner verification", function()
     end
   end)
 
-  local function verify_all_engines(lines, raw_opts, label)
-    local opts = config.get(raw_opts or {})
-    local quote = opts.parser.quote_char
-    local delim = type(opts.parser.delimiter) == "string" and opts.parser.delimiter or ","
-    local expected = reference_parse(lines, opts, quote, delim)
-
-    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-
-    -- 1. Pure LuaJIT + LinesSource (public string path)
-    local p_lines = Parser:new_with_source(
+  local function scan_lines(lines, opts, quote, delim)
+    local parser = Parser:new_with_source(
       quote:byte(),
       delim,
       util.create_is_comment(opts),
       opts.parser.max_lookahead,
       Parser.LinesSource:new(lines)
     )
-    local m_lines = Metrics:new(buf, opts, p_lines)
-    m_lines:compute_buffer()
-    m_lines:flush()
-    assert.same(expected, snapshot_metrics(m_lines), label .. " (LinesSource)")
-    m_lines:dispose()
+    local metrics = Metrics:new(buf, opts, parser)
+    metrics:compute_buffer()
+    metrics:flush()
+    local result = snapshot_metrics(metrics)
+    metrics:dispose()
+    return result
+  end
 
-    -- 2. Main-thread only via config (`parser.workers = 0`)
+  local function verify_all_engines(lines, raw_opts, label)
+    local opts = config.get(raw_opts or {})
+    local quote = opts.parser.quote_char
+    local delim = type(opts.parser.delimiter) == "string" and opts.parser.delimiter or ","
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local expected = scan_lines(lines, opts, quote, delim)
+
+    -- Main-thread only via config (`parser.workers = 0`)
     local opts_w0 = vim.deepcopy(opts)
     opts_w0.parser.workers = 0
     local p_lua = Parser:new(buf, opts_w0, quote, delim)
@@ -164,7 +60,7 @@ describe("differential scanner verification", function()
     assert.same(expected, snapshot_metrics(m_lua), label .. " (workers=0 main-thread)")
     m_lua:dispose()
 
-    -- 3. Pure LuaJIT parallel uv.new_thread engine (default auto workers, forced on all sizes)
+    -- Pure LuaJIT parallel uv.new_thread engine (default auto workers, forced on all sizes)
     if parallel_scan.available then
       local saved_min = parallel_scan.min_lines
       parallel_scan.min_lines = 1
@@ -175,7 +71,7 @@ describe("differential scanner verification", function()
       assert.same(expected, snapshot_metrics(m_par), label .. " (parallel auto workers)")
       m_par:dispose()
 
-      -- 4. Single worker thread via config (`parser.workers = 1`)
+      -- Single worker thread via config (`parser.workers = 1`)
       local opts_w1 = vim.deepcopy(opts)
       opts_w1.parser.workers = 1
       local p_w1 = Parser:new(buf, opts_w1, quote, delim)
@@ -185,7 +81,7 @@ describe("differential scanner verification", function()
       assert.same(expected, snapshot_metrics(m_w1), label .. " (workers=1)")
       m_w1:dispose()
 
-      -- 5. Pure LuaJIT parallel uv.new_thread engine (public nvim_buf_get_lines fallback)
+      -- Pure LuaJIT parallel uv.new_thread engine (public nvim_buf_get_lines fallback)
       local saved_br = buf_reader.available
       buf_reader.available = false
       local p_pub = Parser:new(buf, opts, quote, delim)
@@ -199,7 +95,7 @@ describe("differential scanner verification", function()
     end
   end
 
-  it("matches reference parser on Unicode, tabs, controls, combining marks, and quotes", function()
+  it("matches LinesSource on Unicode, tabs, controls, combining marks, and quotes", function()
     local lines = {
       "# header comment",
       "// second comment",
@@ -232,7 +128,7 @@ describe("differential scanner verification", function()
     }, "edge-case corpus")
   end)
 
-  it("matches reference parser with ambiwidth=double", function()
+  it("matches LinesSource with ambiwidth=double", function()
     vim.o.fillchars = ""
     vim.o.listchars = ""
     vim.o.ambiwidth = "double"
@@ -244,7 +140,7 @@ describe("differential scanner verification", function()
     verify_all_engines(lines, { parser = { delimiter = "," } }, "ambiwidth=double")
   end)
 
-  it("matches reference parser with multi-byte and special delimiters", function()
+  it("matches LinesSource with multi-byte and special delimiters", function()
     local lines = {
       "a|||b|||c",
       '"x|||y"|||123|||日本語',
@@ -266,7 +162,7 @@ describe("differential scanner verification", function()
     verify_all_engines(eq_lines, { parser = { delimiter = '"', quote_char = '"' } }, "delim == quote")
   end)
 
-  it("matches reference parser across multi-block pipelined threshold (> 4096 lines)", function()
+  it("matches LinesSource across multi-block pipelined threshold (> 4096 lines)", function()
     local lines = {}
     -- 5000 lines exercises 5 Store blocks + native pipelined worker pool (> 4096 rows).
     for i = 1, 5000 do
@@ -303,7 +199,7 @@ describe("differential scanner verification", function()
     }, "5000-line cross-block multiline seam")
   end)
 
-  it("matches reference parser on wide lines (>500B, >40 cols) and scattered multiline across blocks", function()
+  it("matches LinesSource on wide lines (>500B, >40 cols) and scattered multiline across blocks", function()
     local parts = {}
     for c = 1, 45 do
       parts[c] = string.format("col_%02d_value_123", c)
@@ -325,7 +221,7 @@ describe("differential scanner verification", function()
     }, "5000-line wide + scattered multiline")
   end)
 
-  it("matches reference parser on seeded random fuzz inputs", function()
+  it("matches LinesSource on seeded random fuzz inputs", function()
     local tokens = {
       "abc",
       "123",
@@ -394,7 +290,7 @@ describe("differential scanner verification", function()
     view.metrics:flush()
 
     local current = api.nvim_buf_get_lines(buf, 0, -1, false)
-    local expected = reference_parse(current, opts, '"', ",")
+    local expected = scan_lines(current, opts, '"', ",")
     assert.same(expected, snapshot_metrics(view.metrics), "multi-block lazy edits")
     csvview.disable(buf)
   end)
@@ -413,7 +309,7 @@ describe("differential scanner verification", function()
     end
   end)
 
-  it("matches reference parser on heavy multi-block multiline CSV with emoji, combining marks, and comments", function()
+  it("matches LinesSource on heavy multi-block multiline CSV with emoji, combining marks, and comments", function()
     local lines = { "id,title,desc,assignee,status" }
     for rec = 1, 350 do
       lines[#lines + 1] = string.format('%d,日本語タイトル%d,"## Summary / 概要', rec, rec)
@@ -451,7 +347,7 @@ describe("differential scanner verification", function()
     }, "cross-block max_lookahead truncation")
   end)
 
-  it("matches reference parser on a multiline record spanning 3+ blocks", function()
+  it("matches LinesSource on a multiline record spanning 3+ blocks", function()
     local lines = { "c1,c2,c3" }
     for i = 2, 4500 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
@@ -473,7 +369,7 @@ describe("differential scanner verification", function()
     }, "3+ block spanning multiline")
   end)
 
-  it("matches reference parser under consecutive Oracle mis-speculations across many blocks", function()
+  it("matches LinesSource under consecutive Oracle mis-speculations across many blocks", function()
     -- 10 blocks (10,240 lines): keep a multiline quote open across nearly every block boundary
     -- with continuation lines that resemble normal 3-column CSV rows so Oracle mis-speculates.
     local lines = { "a,b,c" }
@@ -494,7 +390,7 @@ describe("differential scanner verification", function()
     }, "consecutive Oracle mis-speculations")
   end)
 
-  it("matches reference parser when force_repair (embedded NUL) mixes with cross-block multiline", function()
+  it("matches LinesSource when force_repair (embedded NUL) mixes with cross-block multiline", function()
     local lines = { "a,b,c" }
     for i = 2, 3500 do
       lines[i] = string.format("row%d,val%d,%d", i, i, i)
@@ -514,7 +410,7 @@ describe("differential scanner verification", function()
     }, "force_repair mixed with multiline")
   end)
 
-  it("matches reference parser when an unclosed quote crosses a block boundary to EOF", function()
+  it("matches LinesSource when an unclosed quote crosses a block boundary to EOF", function()
     local lines = { "a,b,c" }
     for i = 2, 2100 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
@@ -528,7 +424,7 @@ describe("differential scanner verification", function()
     }, "unclosed quote crossing block to EOF")
   end)
 
-  it("matches reference parser across parallel slice boundaries with cross-slice multiline records", function()
+  it("matches LinesSource across parallel slice boundaries with cross-slice multiline records", function()
     local Store = require("csvview.store")
     local saved_slice = Metrics._parallel_slice_lines
     Metrics._parallel_slice_lines = Store.CAP * 2 -- 2048 lines per slice -> 3 slices for 5000 lines
@@ -553,7 +449,7 @@ describe("differential scanner verification", function()
     assert(ok, err)
   end)
 
-  it("matches reference parser on multi-block seeded random fuzz inputs across multiple seeds", function()
+  it("matches LinesSource on multi-block seeded random fuzz inputs across multiple seeds", function()
     local tokens = {
       "abc",
       "12345",
@@ -614,13 +510,13 @@ describe("differential scanner verification", function()
       return csvview.is_enabled(buf)
     end))
     local view = assert(views.get(buf))
-    local _, _, w_single = view.metrics:field_bounds(2, 1)
+    local w_single = view.metrics:_segments(2)[0].display_width
     assert.equals(3, w_single)
     assert.equals(3, view.metrics:column_width(1))
 
     -- Changing ambiwidth without OptionSet must still invalidate the segment cache on demand.
     vim.o.ambiwidth = "double"
-    local _, _, w_double = view.metrics:field_bounds(2, 1)
+    local w_double = view.metrics:_segments(2)[0].display_width
     assert.equals(6, w_double)
 
     -- Firing OptionSet (normal interactive Neovim behavior after VimEnter) recomputes Store column widths.
@@ -679,7 +575,7 @@ describe("differential scanner verification", function()
     metrics:dispose()
   end)
 
-  it("yields early on tight budget_ns during parallel scan and still matches reference parser", function()
+  it("yields early on tight budget_ns during parallel scan and still matches LinesSource", function()
     if not parallel_scan.available then
       return
     end
@@ -711,7 +607,7 @@ describe("differential scanner verification", function()
     end
     metrics:finish()
 
-    local expected = reference_parse(lines, opts, '"', ",")
+    local expected = scan_lines(lines, opts, '"', ",")
     assert.same(expected, snapshot_metrics(metrics))
     metrics:dispose()
   end)

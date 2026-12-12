@@ -23,7 +23,7 @@ local CLS_WIDE = M.CLS_WIDE
 local CLS_END = M.CLS_END
 
 --- Populate a 256-entry byte classification table for single-byte `delim_byte` and `quote_byte`.
---- Quote takes precedence over delimiter to match `Parser:parse_record`.
+--- Quote takes precedence over delimiter.
 ---@param cls ffi.cdata* uint8_t[256]
 ---@param delim_byte integer
 ---@param quote_byte integer

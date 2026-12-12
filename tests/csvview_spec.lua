@@ -142,7 +142,7 @@ describe("csvview", function()
       -- The whole line is one field with the new delimiter.
       local view = require("csvview.view").get(bufnr)
       assert(view)
-      assert.equals(1, view.metrics:row({ lnum = 1 }):field_count())
+      assert.equals(1, (select(2, view.metrics:line_info(1))))
 
       csvview.disable(bufnr)
     end)

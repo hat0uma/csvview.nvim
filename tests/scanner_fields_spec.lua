@@ -1,9 +1,35 @@
-local strings = require("csvview.strings")
+local Parser = require("csvview.parser")
+local Scanner = require("csvview.scan")
+local Store = require("csvview.store")
+local config = require("csvview.config")
+local ffi = require("ffi")
+local width = require("csvview.width")
 
-describe("strings", function()
+local function display_width(line, first, last)
+  width.sync_options()
+  return width.field_width_ptr(ffi.cast("const uint8_t *", line), first, last)
+end
+
+local function is_number(line, col)
+  local opts = config.get()
+  local parser = Parser:new_with_source(
+    string.byte('"'),
+    ";",
+    require("csvview.util").create_is_comment(opts),
+    opts.parser.max_lookahead,
+    Parser.LinesSource:new({ line .. ";" })
+  )
+  local scanner = Scanner.new(opts, parser, 0)
+  local segments, count = scanner:parse_line_segments(1, Store.SINGLE)
+  assert(count >= (col or 1))
+  return segments[(col or 1) - 1].is_number ~= 0
+end
+
+config.setup()
+describe("scanner fields", function()
   describe("display_width", function()
     local orig = {}
-    local function save_options()
+    before_each(function()
       orig.cellwidth = vim.fn.getcellwidths()
       vim.fn.setcellwidths({})
       orig.fillchars = vim.o.fillchars
@@ -11,14 +37,14 @@ describe("strings", function()
       orig.tabstop = vim.o.tabstop
       vim.o.tabstop = 8
       orig.ambiwidth = vim.o.ambiwidth
-    end
+    end)
 
-    local function restore_options()
+    after_each(function()
       vim.o.ambiwidth = orig.ambiwidth
       vim.fn.setcellwidths(orig.cellwidth)
       vim.o.fillchars = orig.fillchars
       vim.o.tabstop = orig.tabstop
-    end
+    end)
 
     -- Basic cases (ambiwidth independent)
     local basic_cases = {
@@ -33,15 +59,12 @@ describe("strings", function()
       it(case.desc, function()
         local offset = case.offset or 0
         local endpos = case.endpos or #case.str
-        assert.are.same(case.expected, strings.display_width(case.str, offset, endpos))
+        assert.are.same(case.expected, display_width(case.str, offset, endpos))
       end)
     end
 
     -- Tab cases (tabstop=8)
     describe("with tabs", function()
-      save_options()
-      vim.o.tabstop = 8
-
       local tab_cases = {
         -- tab at position 0 expands to 8
         { str = "\tabc", expected = 11, desc = "tab at start" },
@@ -55,17 +78,13 @@ describe("strings", function()
         it(case.desc, function()
           local offset = case.offset or 0
           local endpos = case.endpos or #case.str
-          assert.are.same(case.expected, strings.display_width(case.str, offset, endpos))
+          assert.are.same(case.expected, display_width(case.str, offset, endpos))
         end)
       end
-
-      restore_options()
     end)
 
     -- East Asian Ambiguous width cases
     describe("with ambiwidth", function()
-      save_options()
-
       -- Characters like "├─┤" are East Asian Ambiguous
       local ambi_cases = {
         { str = "├─┤", ambiwidth = "single", expected = 3, desc = "box drawing single" },
@@ -79,11 +98,9 @@ describe("strings", function()
           vim.o.ambiwidth = case.ambiwidth
           local offset = case.offset or 0
           local endpos = case.endpos or #case.str
-          assert.are.same(case.expected, strings.display_width(case.str, offset, endpos))
+          assert.are.same(case.expected, display_width(case.str, offset, endpos))
         end)
       end
-
-      restore_options()
     end)
   end)
 
@@ -112,19 +129,19 @@ describe("strings", function()
 
     for _, case in ipairs(cases) do
       it(string.format("%s %s: %s ", case.desc, case.expected and "is number" or "is not number", case.line), function()
-        assert.are.same(case.expected, strings.is_number(case.line, 0, #case.line))
+        assert.are.same(case.expected, is_number(case.line))
       end)
     end
 
     describe("with offset and endpos", function()
       it("extracts number from middle of line", function()
-        local line = "abc,123,def"
-        assert.are.same(true, strings.is_number(line, 4, 7))
+        local line = "abc;123;def"
+        assert.are.same(true, is_number(line, 2))
       end)
 
       it("extracts non-number from middle of line", function()
-        local line = "abc,def,123"
-        assert.are.same(false, strings.is_number(line, 4, 7))
+        local line = "abc;def;123"
+        assert.are.same(false, is_number(line, 2))
       end)
     end)
   end)

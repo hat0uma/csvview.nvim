@@ -1,13 +1,7 @@
-local scheduler = require("csvview.scheduler")
 local util = require("csvview.util")
 
 local str_byte = string.byte
 local str_sub = string.sub
-
--- NOTE: Avoid creating closures per parse in the hot paths of this module.
--- LuaJIT specializes traces to the closure objects that are called (and folds their upvalues as constants).
--- If closures are recreated for every parse, the traces compiled in the first parse no longer match,
--- and every subsequent parse falls back to the interpreter. Use objects with methods instead.
 
 --- @class CsvView.Parser.Source
 --- @field get_line fun(self: CsvView.Parser.Source, lnum:integer):string?
@@ -111,16 +105,8 @@ end
 ---@field start_pos integer 1-based start position of the fields
 ---@field text string|string[] the text of the field. if the field is a quoted field, it will be a string array.
 
---- Parsing event handler. Events are dispatched as method calls (`handler:on_field(...)`).
----@class CsvView.Parser.Handler
----@field on_comment fun(self: CsvView.Parser.Handler, lnum: integer): integer? called for comment lines
----@field on_record_start fun(self: CsvView.Parser.Handler, lnum: integer) called when a record starts
----@field on_field fun(self: CsvView.Parser.Handler, col_idx: integer, lnum: integer, line: string, offset: integer, endpos: integer) called for each field
----@field on_record_end fun(self: CsvView.Parser.Handler, startlnum: integer, endlnum: integer, terminated: boolean): integer? called when a record ends. Returns new endlnum if needed.
-
 ---@class CsvView.Parser
 ---@field private _quote_char integer
----@field private _delim_bytes integer[]
 ---@field private _delim_str string
 ---@field private _is_comment_line fun(lnum:integer, line:string): boolean
 ---@field private _max_lookahead integer
@@ -154,7 +140,6 @@ end
 function CsvViewParser:new_with_source(quote_char, delimiter, is_comment, max_lookahead, source)
   local obj = setmetatable({}, self)
   obj._quote_char = quote_char
-  obj._delim_bytes = { delimiter:byte(1, #delimiter) }
   obj._delim_str = delimiter
   obj._is_comment_line = is_comment
   obj._max_lookahead = max_lookahead
@@ -169,279 +154,75 @@ function CsvViewParser:invalidate_cache()
 end
 
 function CsvViewParser:delimiter_length()
-  return #self._delim_bytes
+  return #self._delim_str
 end
 
 function CsvViewParser:line_count()
   return self._source:get_line_count()
 end
 
---- Parse the record starting at `lnum` and dispatch parsing events to `handler`.
----@param lnum integer
----@param handler CsvView.Parser.Handler
----@return integer endlnum the last line number of the record
----@return integer? new_endlnum the value returned by `handler:on_record_end`
-function CsvViewParser:parse_record(lnum, handler)
-  local source = self._source
-  local line = source:get_line(lnum)
-  if not line then
-    return lnum
-  end
-
-  -- Comment Check
-  if self._is_comment_line(lnum, line) then
-    return lnum, handler:on_comment(lnum)
-  end
-
-  handler:on_record_start(lnum)
-  if #line == 0 then
-    return lnum, handler:on_record_end(lnum, lnum, true)
-  end
-
-  local len = #line
-  local pos = 1
-  local field_start = 1
-  local col_idx = 1
-  local current_lnum = lnum
-  local terminated = true
-
-  local delim_bytes = self._delim_bytes
-  local delim_first_byte = delim_bytes[1]
-  local max_lookahead = self._max_lookahead
-  local delim_len = #self._delim_bytes
-  local quote_char = self._quote_char
-
-  while pos <= len do
-    local b = str_byte(line, pos)
-
-    if b == quote_char then
-      -- QUOTED FIELD
-      pos = pos + 1 -- Skip opening quote
-
-      while true do
-        local close_pos = self:_find_closing_quote(line, pos)
-        if close_pos then
-          -- Found closing quote on this line
-          pos = close_pos + 1
-          break
-        end
-
-        -- Multi-line field logic
-        -- Grab rest of line
-        handler:on_field(col_idx, current_lnum, line, field_start - 1, #line)
-
-        -- Check limits
-        if current_lnum >= math.min(lnum + max_lookahead, source:get_line_count()) then
-          terminated = false
-          return current_lnum, handler:on_record_end(lnum, current_lnum, terminated)
-        end
-
-        -- Fetch next line
-        current_lnum = current_lnum + 1
-        local next_line = source:get_line(current_lnum)
-        if not next_line then -- EOF
-          terminated = false
-          return current_lnum, handler:on_record_end(lnum, current_lnum, terminated)
-        end
-        -- Reset for new line
-        line = next_line
-        len = #line
-        pos = 1
-        field_start = 1
-      end
-
-    -- DELIMITER CHECK
-    elseif b == delim_first_byte then
-      local is_match = true
-      if delim_len > 1 then
-        -- Compare remaining bytes of multi-char delimiter
-        for i = 2, delim_len do
-          if str_byte(line, pos + i - 1) ~= delim_bytes[i] then
-            is_match = false
-            break
-          end
-        end
-      end
-
-      if is_match then
-        -- Field Complete
-        handler:on_field(col_idx, current_lnum, line, field_start - 1, pos - 1)
-
-        col_idx = col_idx + 1
-        pos = pos + delim_len
-        field_start = pos
-      else
-        pos = pos + 1
-      end
-    else
-      -- Normal character, just advance
-      pos = pos + 1
-    end
-  end
-
-  -- Finalize last field
-  handler:on_field(col_idx, current_lnum, line, field_start - 1, len)
-  return current_lnum, handler:on_record_end(lnum, current_lnum, terminated)
-end
-
---- Field collector for convenience APIs.
---- NOTE: This collector extracts field text via string.sub, which has allocation overhead.
---- For performance-critical paths, use parse_records() with a handler directly.
----@class CsvView.Parser.FieldCollector: CsvView.Parser.Handler
----@field fields CsvView.Parser.FieldInfo[]
----@field is_comment boolean
----@field terminated boolean
----@field private _current_field CsvView.Parser.FieldInfo?
----@field private _current_col integer
-local FieldCollector = {}
-FieldCollector.__index = FieldCollector
-
----@return CsvView.Parser.FieldCollector
-function FieldCollector:new()
-  local obj = setmetatable({}, self)
-  obj.fields = {}
-  obj.is_comment = false
-  obj.terminated = true
-  obj._current_field = nil
-  obj._current_col = 0
-  return obj
-end
-
-function FieldCollector:on_comment()
-  self.is_comment = true
-end
-
-function FieldCollector:on_record_start() end
-
-function FieldCollector:on_record_end(_, _, terminated)
-  self.terminated = terminated
-  if self._current_field then
-    table.insert(self.fields, self._current_field)
-    self._current_field = nil
-  end
-end
-
-function FieldCollector:on_field(col_idx, _, line, offset, len)
-  local text = str_sub(line, offset + 1, len)
-  if col_idx ~= self._current_col then
-    if self._current_field then
-      table.insert(self.fields, self._current_field)
-    end
-    self._current_field = { start_pos = offset + 1, text = text }
-    self._current_col = col_idx
+local function append_field(fields, col, line, first, last)
+  local text = str_sub(line, first, last)
+  local field = fields[col]
+  if not field then
+    fields[col] = { start_pos = first, text = text }
+  elseif type(field.text) == "table" then
+    table.insert(field.text, text)
   else
-    -- Append to existing field (multiline)
-    local t = self._current_field.text
-    if type(t) == "table" then
-      table.insert(t, text)
-    else
-      self._current_field.text = { t, text }
-    end
+    field.text = { field.text, text }
   end
 end
 
---- Parse a single line and return field info table.
---- NOTE: This is a convenience API for testing and simple use cases.
---- For performance-critical paths, use parse_records() with a handler directly.
+--- Extract field text for delimiter and header detection.
 ---@param lnum integer
 ---@return boolean is_comment
 ---@return CsvView.Parser.FieldInfo[] fields
 ---@return integer endlnum
----@return boolean terminated
 function CsvViewParser:parse_line(lnum)
-  local collector = FieldCollector:new()
-  local endlnum = self:parse_record(lnum, collector)
-  return collector.is_comment, collector.fields, endlnum, collector.terminated
-end
-
----@class CsvView.Parser.RecordsHandler: CsvView.Parser.Handler
----@field on_end fun(self: CsvView.Parser.RecordsHandler, err: string?) called when parsing is complete
-
----@class CsvView.Parser.ParseTask: CsvView.Scheduler.Task
-local ParseTask = {}
-ParseTask.__index = ParseTask
-
-function ParseTask:step(units)
-  if self.cancel_token and self.cancel_token.cancelled then
-    return true
+  local source = self._source
+  local line = source:get_line(lnum)
+  local fields = {}
+  if not line then
+    return false, fields, lnum
+  end
+  if self._is_comment_line(lnum, line) then
+    return true, fields, lnum
+  end
+  if #line == 0 then
+    return false, fields, lnum
   end
 
-  local parser, handler = self.parser, self.handler
-  local lnum = self.current_lnum
-  local chunk_end = math.min(lnum + units - 1, self.end_lnum)
-  while lnum <= chunk_end do
-    local record_end, extended_end = parser:parse_record(lnum, handler)
-    if extended_end then
-      self.end_lnum = math.max(self.end_lnum, extended_end)
-    end
-    lnum = record_end + 1
-  end
-  self.current_lnum = lnum
-  return lnum > self.end_lnum
-end
-
-function ParseTask:finish(err)
-  self.parser:invalidate_cache()
-  if self.cancel_token and self.cancel_token.cancelled then
-    err = "cancelled"
-  end
-  self.handler:on_end(err)
-  if not err and self.started_at then
-    local elapsed = (vim.uv.hrtime() - self.started_at) / 1e6
-    vim.notify(string.format("csvview: parsing buffer done in %d[ms]", elapsed))
-  end
-end
-
---- Parse records with async chunking, dispatching parsing events to `handler`.
----@param async_chunksize integer
----@param handler CsvView.Parser.RecordsHandler
----@param startlnum? integer
----@param endlnum? integer
----@param cancel_token? { cancelled: boolean }
----@return CsvView.Scheduler.Job
-function CsvViewParser:parse_records(async_chunksize, handler, startlnum, endlnum, cancel_token)
-  startlnum = startlnum or 1
-  endlnum = endlnum or self._source:get_line_count()
-
-  local task = setmetatable({
-    parser = self,
-    handler = handler,
-    current_lnum = startlnum,
-    end_lnum = endlnum,
-    cancel_token = cancel_token,
-  }, ParseTask)
-  if (endlnum - startlnum) / async_chunksize > 1000 then
-    task.started_at = vim.uv.hrtime()
-    vim.notify("csvview: parsing buffer, please wait...")
-  end
-
-  return scheduler.run(task, { granularity = async_chunksize })
-end
-
---- Find the closing quote for a quoted field.
----@param line string The line to search in. mutate
----@param start_pos integer The starting position to search from.
----@return integer? pos The position of the closing quote.
-function CsvViewParser:_find_closing_quote(line, start_pos)
-  local len = #line
-  local q = self._quote_char
-  local pos = start_pos
-
-  while pos <= len do
-    if str_byte(line, pos) == q then
-      if str_byte(line, pos + 1) == q then
-        -- This is an escaped quote, skip the next character
+  local limit = math.min(lnum + self._max_lookahead, source:get_line_count())
+  local delimiter = self._delim_str
+  local delim_first = str_byte(delimiter)
+  local col, quoted = 1, false
+  while true do
+    local first, pos = 1, 1
+    while pos <= #line do
+      local byte = str_byte(line, pos)
+      if byte == self._quote_char then
+        if quoted and str_byte(line, pos + 1) == byte then
+          pos = pos + 1
+        else
+          quoted = not quoted
+        end
         pos = pos + 1
+      elseif not quoted and byte == delim_first and str_sub(line, pos, pos + #delimiter - 1) == delimiter then
+        append_field(fields, col, line, first, pos - 1)
+        col = col + 1
+        pos = pos + #delimiter
+        first = pos
       else
-        -- This is the end of the quoted field
-        return pos
+        pos = pos + 1
       end
     end
-
-    pos = pos + 1
+    append_field(fields, col, line, first, #line)
+    if not quoted or lnum >= limit then
+      return false, fields, lnum
+    end
+    lnum = lnum + 1
+    line = assert(source:get_line(lnum))
   end
-
-  return nil
 end
 
 CsvViewParser.BufferSource = BufferSource

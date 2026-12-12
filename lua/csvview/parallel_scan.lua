@@ -110,7 +110,6 @@ local function ensure_pool(nworkers)
       new_bufs[slot.id] = { data = typed_data, cap = INITIAL_SLOT_CAP }
       slot.job.cw_ptr = cw_u64
       slot.job.data_ptr = ptr_to_u64(typed_data)
-      slot.job.data_cap = INITIAL_SLOT_CAP
       slot.job.bmax_ptr = ptr_to_u64(bmax)
       slot.job.bmax_cap = INITIAL_BMAX_CAP
     end,
@@ -156,7 +155,6 @@ local function ensure_slot_data_cap(slot, need)
   slot_buf.data = typed
   slot_buf.cap = new_cap
   slot.job.data_ptr = ptr_to_u64(typed)
-  slot.job.data_cap = new_cap
   return typed
 end
 
@@ -553,7 +551,5 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     state
   )
 end
-
-M._shutdown = shutdown_pool
 
 return M

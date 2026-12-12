@@ -241,19 +241,13 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
   local delim = opts.parser.delimiter
   ---@diagnostic disable-next-line: no-unknown
   local char
-  local auto, scores --- @type boolean, table<string,number>?
+  local auto = false
+  local scores ---@type table<string,number>?
   if type(delim) == "function" then
     char = delim(bufnr)
-    auto = false
   elseif type(delim) == "string" then
     char = delim
-    auto = false
   elseif type(delim) == "table" then
-    if type(delim.default) == "string" then ---@diagnostic disable-line: undefined-field
-      -- Backwards compatibility for opts.parser.delimiter.default
-      vim.deprecate("opts.parser.delimiter.default", "opts.parser.delimiter.fallbacks", "2.0.0", "csvview.nvim")
-      delim.ft["csv"] = delim.default ---@diagnostic disable-line: undefined-field
-    end
     -- If the delimiter is a table, it should contain a mapping of filetypes to delimiters.
     -- If the filetype is not found, it will try to detect the delimiter using the sniffer.
     char = delim.ft[vim.bo.filetype]
@@ -266,8 +260,6 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
         delim.fallbacks
       )
       auto = true
-    else
-      auto = false
     end
   end
 
@@ -275,21 +267,13 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
   return char, auto, scores
 end
 
---- Get quote char character
----@param bufnr integer
 ---@param opts CsvView.InternalOptions
----@return string quote_char, boolean auto, table<string, number>? scores
-function M.resolve_quote_char(bufnr, opts)
-  local delim = opts.parser.quote_char
-  ---@diagnostic disable-next-line: no-unknown
-  local char
-  if type(delim) == "string" then
-    char = delim
-  end
-
+---@return string quote_char
+function M.resolve_quote_char(opts)
+  local char = opts.parser.quote_char
   assert(type(char) == "string", string.format("quote char must be a string, got %s", type(char)))
   assert(#char == 1, string.format("quote char must be a single character, got %s", char))
-  return char, false
+  return char
 end
 
 --- Get the line number of the header in the buffer

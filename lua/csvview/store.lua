@@ -33,14 +33,6 @@ local Store = {
 }
 Store.__index = Store
 
-local function adjust_kind(block, kind, delta)
-  if kind == ML_CONT then
-    block.ncont = block.ncont + delta
-  elseif kind == COMMENT then
-    block.ncomment = block.ncomment + delta
-  end
-end
-
 local function new_block(all_placeholder)
   return {
     lines = nil,
@@ -48,7 +40,6 @@ local function new_block(all_placeholder)
     uniform_nf = nil,
     n = 0,
     ncont = 0,
-    ncomment = 0,
     holders = holders_t(HOLDER_WORDS),
     bmax = nil,
     bmax_cap = 0,
@@ -120,8 +111,10 @@ local function split_block(block, at)
   for i = at, block.n - 1 do
     local line = lines[i]
     tlines[i - at] = line
-    adjust_kind(tail, line.kind, 1)
-    adjust_kind(block, line.kind, -1)
+    if line.kind == ML_CONT then
+      tail.ncont = tail.ncont + 1
+      block.ncont = block.ncont - 1
+    end
     if holder_get(block, i) then
       holder_set(tail, i - at)
       holder_clear(block, i)
@@ -206,8 +199,6 @@ end
 Store.ensure_bmax = ensure_bmax
 Store.holder_get = holder_get
 Store.holder_set = holder_set
-Store.holder_clear = holder_clear
-Store.materialize_block = materialize_block
 
 function Store:new(delim_len)
   local obj = setmetatable({ delim_len = delim_len }, self)
@@ -217,17 +208,13 @@ end
 
 function Store:reset(nlines)
   self.blocks = {}
-  self.nlines, self.ncont, self.ncomment = 0, 0, 0
-  self._lp, self._cp, self._mp = {}, {}, {}
+  self.nlines, self.ncont = 0, 0
+  self._lp, self._cp = {}, {}
   self._dirty_from = 1
   self._uniform = true
   if nlines then
     self:insert_placeholders(1, nlines)
   end
-end
-
-function Store:count()
-  return self.nlines
 end
 
 function Store:is_uniform()
@@ -264,11 +251,9 @@ end
 ---@param holders_src ffi.cdata* const uint32_t*
 function Store:commit_uniform_block(block_idx, field_count, col_max_src, max_cols, holders_src)
   local block = self.blocks[block_idx]
-  if block.ncont > 0 or block.ncomment > 0 then
+  if block.ncont > 0 then
     self.ncont = self.ncont - block.ncont
-    self.ncomment = self.ncomment - block.ncomment
     block.ncont = 0
-    block.ncomment = 0
     self:_dirty(block_idx)
   end
   apply_block_widths(block, col_max_src, max_cols, holders_src)
@@ -303,14 +288,13 @@ function Store:commit_block_rows(
   holders_src
 )
   local block = self.blocks[block_idx]
-  local old_ncont, old_ncomment = block.ncont, block.ncomment
+  local old_ncont = block.ncont
   apply_block_widths(block, col_max_src, max_cols, holders_src)
   block.uniform_nf = nil
 
   local lines = materialize_block(block)
   local block_rows = block.n
   local ncont = 0
-  local ncomment = 0
   for row = first_row, end_row - 1 do
     local row_kind = kind_arr[row]
     local line_entry = lines[row]
@@ -321,8 +305,6 @@ function Store:commit_block_rows(
     line_entry.flags = flags_arr[row]
     if row_kind == ML_CONT then
       ncont = ncont + 1
-    elseif row_kind == COMMENT then
-      ncomment = ncomment + 1
     end
   end
   for row = 0, first_row - 1 do
@@ -335,10 +317,8 @@ function Store:commit_block_rows(
   end
 
   block.ncont = ncont
-  block.ncomment = ncomment
-  if ncont ~= old_ncont or ncomment ~= old_ncomment then
+  if ncont ~= old_ncont then
     self.ncont = self.ncont + (ncont - old_ncont)
-    self.ncomment = self.ncomment + (ncomment - old_ncomment)
     self:_dirty(block_idx)
   end
 end
@@ -347,11 +327,9 @@ end
 ---@param block_idx integer 1-based block index in `self.blocks`
 function Store:reset_block(block_idx)
   local block = self.blocks[block_idx]
-  if block.ncont > 0 or block.ncomment > 0 then
+  if block.ncont > 0 then
     self.ncont = self.ncont - block.ncont
-    self.ncomment = self.ncomment - block.ncomment
     block.ncont = 0
-    block.ncomment = 0
     self:_dirty(block_idx)
   end
   block.lines = nil
@@ -385,30 +363,29 @@ function Store:_dirty(index)
 end
 
 function Store:prefixes()
-  local lp, cp, mp = self._lp, self._cp, self._mp
+  local lp, cp = self._lp, self._cp
   local from = self._dirty_from
   if from then
     local blocks = self.blocks
-    local lnum, cont, comments = 1, 0, 0
+    local lnum, cont = 1, 0
     if from > 1 then
       local prev = blocks[from - 1]
       lnum = lp[from - 1] + prev.n
       cont = cp[from - 1] + prev.ncont
-      comments = mp[from - 1] + prev.ncomment
     end
     for i = from, #blocks do
       local block = blocks[i]
-      lp[i], cp[i], mp[i] = lnum, cont, comments
-      lnum, cont, comments = lnum + block.n, cont + block.ncont, comments + block.ncomment
+      lp[i], cp[i] = lnum, cont
+      lnum, cont = lnum + block.n, cont + block.ncont
     end
     for i = #blocks + 1, #lp do
-      lp[i], cp[i], mp[i] = nil, nil, nil
+      lp[i], cp[i] = nil, nil
     end
     -- Since no block can exceed CAP, this equality proves all preceding blocks are full.
     self._uniform = #blocks == 0 or lnum - blocks[#blocks].n == (#blocks - 1) * CAP + 1
     self._dirty_from = nil
   end
-  return lp, cp, mp
+  return lp, cp
 end
 
 function Store:locate(lnum)
@@ -473,11 +450,10 @@ function Store:commit_structure(lnum, kind, aux, skipped, terminated, nf)
     block.stale = true
     holder_clear(block, i)
   end
-  if old_kind ~= kind then
-    adjust_kind(block, old_kind, -1)
-    adjust_kind(block, kind, 1)
-    self.ncont = self.ncont + (kind == ML_CONT and 1 or 0) - (old_kind == ML_CONT and 1 or 0)
-    self.ncomment = self.ncomment + (kind == COMMENT and 1 or 0) - (old_kind == COMMENT and 1 or 0)
+  if old_kind ~= kind and (kind == ML_CONT or old_kind == ML_CONT) then
+    local delta = kind == ML_CONT and 1 or -1
+    block.ncont = block.ncont + delta
+    self.ncont = self.ncont + delta
     self:_dirty(index + 1)
   end
   line.nf, line.aux, line.skipped = nf, aux, skipped
@@ -578,10 +554,10 @@ function Store:remove(at, count)
     if block.lines then
       local lines = block.lines
       for i = slot, slot + take - 1 do
-        local line = lines[i]
-        adjust_kind(block, line.kind, -1)
-        self.ncont = self.ncont - (line.kind == ML_CONT and 1 or 0)
-        self.ncomment = self.ncomment - (line.kind == COMMENT and 1 or 0)
+        if lines[i].kind == ML_CONT then
+          block.ncont = block.ncont - 1
+          self.ncont = self.ncont - 1
+        end
       end
       for i = slot + take, block.n - 1 do
         lines[i - take] = lines[i]
@@ -603,21 +579,17 @@ function Store:remove(at, count)
     local left, right = blocks[i], blocks[i + 1]
     if right and left.n + right.n <= CAP then
       local old_left_n = left.n
-      if
-        (left.all_placeholder and right.all_placeholder)
-        or (left.uniform_nf ~= nil and left.uniform_nf == right.uniform_nf)
-      then
-        left.n = old_left_n + right.n
-      else
+      local both_empty = left.all_placeholder and right.all_placeholder
+      local same_field_count = left.uniform_nf ~= nil and left.uniform_nf == right.uniform_nf
+      if not both_empty and not same_field_count then
         local llines = materialize_block(left)
         local rlines = materialize_block(right)
         for j = 0, right.n - 1 do
-          local line = rlines[j]
-          llines[old_left_n + j] = line
-          adjust_kind(left, line.kind, 1)
+          llines[old_left_n + j] = rlines[j]
         end
-        left.n = old_left_n + right.n
       end
+      left.n = old_left_n + right.n
+      left.ncont = left.ncont + right.ncont
       for j = 0, right.n - 1 do
         if holder_get(right, j) then
           holder_set(left, old_left_n + j)
@@ -645,6 +617,62 @@ function Store:remove(at, count)
   self.nlines = self.nlines - count
   self._uniform = false
   self:_dirty(math.max(first - 1, 1))
+end
+
+function Store:physical_to_logical(lnum)
+  lnum = math.max(0, math.floor(lnum))
+  if lnum > self.nlines then
+    return nil
+  end
+  if self.ncont == 0 or lnum == 0 then
+    return lnum
+  end
+  local block, slot, index = self:locate(lnum)
+  local _, cp = self:prefixes()
+  local logical = lnum - cp[index]
+  if block.ncont > 0 then
+    for i = 0, slot do
+      if block.lines[i].kind == ML_CONT then
+        logical = logical - 1
+      end
+    end
+  end
+  return logical
+end
+
+function Store:logical_to_physical(row_idx)
+  if row_idx < 1 or row_idx > self.nlines - self.ncont or row_idx % 1 ~= 0 then
+    return nil
+  end
+  if self.ncont == 0 then
+    return row_idx
+  end
+  local lp, cp = self:prefixes()
+  local blocks = self.blocks
+  local low, high = 1, #blocks
+  while low < high do
+    local mid = math.floor((low + high + 1) / 2)
+    local preceding = lp[mid] - 1 - cp[mid]
+    if preceding < row_idx then
+      low = mid
+    else
+      high = mid - 1
+    end
+  end
+  local within = row_idx - (lp[low] - 1 - cp[low])
+  local block = blocks[low]
+  if block.ncont == 0 then
+    return lp[low] + within - 1
+  end
+  for i = 0, block.n - 1 do
+    local kind = block.lines[i].kind
+    if kind ~= ML_CONT then
+      within = within - 1
+      if within == 0 then
+        return lp[low] + i
+      end
+    end
+  end
 end
 
 return Store

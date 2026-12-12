@@ -9,7 +9,6 @@ assert(Store.TERMINATED == 1 and Store.CAP == 1024)
 ---@field data_ptr ffi.cdata*|integer
 ---@field bmax_ptr ffi.cdata*|integer
 ---@field comment_ptr ffi.cdata*|integer
----@field data_cap integer
 ---@field bmax_cap integer
 ---@field nrows integer
 ---@field start_lnum integer
@@ -53,7 +52,6 @@ M.JOB_CDEF = [[
     uint64_t data_ptr;
     uint64_t bmax_ptr;
     uint64_t comment_ptr;
-    uint32_t data_cap;
     uint32_t bmax_cap;
     uint32_t nrows;
     uint32_t start_lnum;

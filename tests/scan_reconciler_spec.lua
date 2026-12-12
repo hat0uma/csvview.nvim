@@ -41,7 +41,7 @@ end
 local function scan_range_exact(scanner, store, start_lnum, end_lnum)
   local lnum = start_lnum
   while lnum <= end_lnum do
-    lnum = scanner:scan_record(lnum, store:count(), store, nil) + 1
+    lnum = scanner:scan_record(lnum, store.nlines, store, nil) + 1
   end
 end
 

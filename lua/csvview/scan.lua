@@ -34,7 +34,7 @@ local B_dot, B_comma = 46, 44
 local B_e, B_E = 101, 69
 local B_space, B_tab = 32, 9
 
---- Check if bytes p[offset .. endpos-1] represent a number (exact match with strings.is_number).
+--- Check if bytes p[offset .. endpos-1] represent a number.
 ---@param p ffi.cdata* const uint8_t*
 ---@param offset integer 0-based inclusive
 ---@param endpos integer 0-based exclusive
@@ -136,8 +136,6 @@ local function is_number_ptr(p, offset, endpos)
   return true
 end
 
-M.is_number_ptr = is_number_ptr
-
 ---@class CsvView.Scanner.ParallelConfig
 ---@field bufnr integer
 ---@field delim_byte integer
@@ -151,7 +149,6 @@ M.is_number_ptr = is_number_ptr
 
 ---@class CsvView.Scanner
 ---@field _bufnr integer
----@field _parser CsvView.Parser
 ---@field _source table
 ---@field _is_buffer_source boolean
 ---@field _allow_memline boolean
@@ -185,11 +182,11 @@ Scanner.__index = Scanner
 ---@return CsvView.Scanner
 function M.new(opts, parser, bufnr)
   local quote_byte = parser._quote_char
-  local delim_bytes = parser._delim_bytes
-  local delim_len = #delim_bytes
-  local delim_first = delim_bytes[1]
+  local delimiter = parser._delim_str
+  local delim_len = #delimiter
+  local delim_first = delimiter:byte()
 
-  -- Class table: quote check has higher priority than delimiter check (matches Parser:parse_record).
+  -- Class table: quote check has higher priority than delimiter check.
   local cls = ffi.new("uint8_t[256]")
   for byte = 0, 255 do
     if byte == quote_byte then
@@ -204,9 +201,7 @@ function M.new(opts, parser, bufnr)
   end
 
   local delim_ffi = ffi.new("uint8_t[?]", delim_len)
-  for i = 1, delim_len do
-    delim_ffi[i - 1] = delim_bytes[i]
-  end
+  ffi.copy(delim_ffi, delimiter, delim_len)
 
   local standard_comment = parser._is_comment_line == util.create_is_comment(opts)
   local raw_comments = standard_comment and (opts.parser.comments or {}) or {}
@@ -228,12 +223,11 @@ function M.new(opts, parser, bufnr)
     end
   end
 
-  local delim_has_nul = parser._delim_str:find("\0", 1, true) ~= nil
+  local delim_has_nul = delimiter:find("\0", 1, true) ~= nil
   local is_buffer_source = getmetatable(parser._source) == require("csvview.parser").BufferSource
 
   return setmetatable({
     _bufnr = bufnr,
-    _parser = parser,
     _source = parser._source,
     _is_buffer_source = is_buffer_source,
     _allow_memline = is_buffer_source and not delim_has_nul,

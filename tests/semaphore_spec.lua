@@ -26,7 +26,6 @@ describe("semaphore", function()
         assert.is_nil(Semaphore.new(-1, { backend = backend }))
 
         local s0 = assert(Semaphore.new(0, { backend = backend }))
-        assert.equals(backend, s0:backend())
         assert.is_false(s0:trywait())
 
         s0:post()

@@ -148,12 +148,12 @@ describe("view invalidation and eviction", function()
 
     metrics:clear()
     assert.is_false(metrics:is_dirty())
-    assert.equals(0, metrics:row_count())
+    assert.equals(0, metrics._store.nlines)
     assert.equals(0, metrics:column_count())
 
     api.nvim_buf_set_text(buf, 2, 2, 2, 3, { "C" })
     assert_matches_fresh_redraw("edit after clearing metrics")
-    assert.equals(4, metrics:row_count())
+    assert.equals(4, metrics._store.nlines)
     assert.equals(2, metrics:column_count())
   end)
 

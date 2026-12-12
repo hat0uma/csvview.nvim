@@ -76,14 +76,13 @@ function M.enable(bufnr, opts)
 
   opts = config.get(opts) ---@diagnostic disable-line: cast-local-type
 
-  local quote_char, quote_char_detected, quote_char_scores = util.resolve_quote_char(bufnr, opts)
+  local quote_char = util.resolve_quote_char(opts)
   local delimiter, delimiter_detected, delimiter_scores = util.resolve_delimiter(bufnr, opts, quote_char)
   local header_lnum, header_detected, header_reason = util.resolve_header_lnum(bufnr, opts, delimiter, quote_char)
   vim.b[bufnr].csvview_info = { --- @class CsvView.Info
     quote_char = {
       text = quote_char,
-      auto_detected = quote_char_detected,
-      scores = quote_char_scores,
+      auto_detected = false,
     },
     delimiter = {
       text = delimiter,

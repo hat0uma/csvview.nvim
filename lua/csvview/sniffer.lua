@@ -1,12 +1,6 @@
 local M = {}
 
----@class CsvView.Sniffer.Dialect
----@field delimiter string The detected delimiter character
----@field quote_char string The detected quote character
----@field header_lnum integer? The line number of the header row, if detected
-
 local DEFAULT_DELIMITERS = { ",", "\t", ";", "|", ":", " " }
-local DEFAULT_QUOTE_CHARS = { '"', "'" }
 local DEFAULT_BUF_N_SAMPLES = 10
 
 --- Create a parser for the given sample lines
@@ -34,7 +28,7 @@ end
 ---@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
 ---@param max_lookahead integer Maximum lookahead for parsing
 ---@return number score Consistency score (0-1, higher is better)
-function M._calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
+local function calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
   local lines_to_check = #sample_lines
   local parser = create_parser(sample_lines, delimiter, quote_char, comment, max_lookahead)
 
@@ -84,62 +78,6 @@ function M._calculate_consistency_score(sample_lines, delimiter, quote_char, com
   return consistency_score
 end
 
----Detect quote character by looking for paired quotes
----@param sample_lines string[] Sample lines to analyze
----@param quote_chars? string[] Possible quote characters
----@return string quote_char The detected quote character
----@return table<string, number> scores The scores for quote char
-function M.detect_quote_char(sample_lines, quote_chars)
-  quote_chars = quote_chars or DEFAULT_QUOTE_CHARS
-  local sample = table.concat(sample_lines, "\n")
-  local quote_scores = {} ---@type table<string, number>
-
-  for _, quote_char in ipairs(quote_chars) do
-    local count = 0
-    local in_quote = false
-    local quote_byte = quote_char:byte()
-    local pos = 1
-
-    while pos <= #sample do
-      local char = sample:byte(pos)
-
-      if char == quote_byte then
-        if in_quote and pos < #sample and sample:byte(pos + 1) == quote_byte then
-          -- Escaped quote, skip next character
-          pos = pos + 1
-        else
-          -- Toggle quote state
-          in_quote = not in_quote
-          count = count + 1
-        end
-      end
-
-      pos = pos + 1
-    end
-
-    -- Prefer even counts (properly paired quotes)
-    local score = count
-    if count % 2 == 0 and count > 0 then
-      score = score + 100 -- Bonus for even counts
-    end
-
-    quote_scores[quote_char] = score
-  end
-
-  -- Find the quote character with the highest score
-  local best_quote = quote_chars[1]
-  local best_score = quote_scores[best_quote] or 0
-
-  for quote_char, score in pairs(quote_scores) do
-    if score > best_score then
-      best_quote = quote_char
-      best_score = score
-    end
-  end
-
-  return best_quote, quote_scores
-end
-
 ---Detect delimiter by analyzing field consistency
 ---@param sample_lines string[] Sample lines to analyze
 ---@param delimiters? string[] Possible delimiter characters
@@ -153,8 +91,7 @@ function M.detect_delimiter(sample_lines, delimiters, quote_char, comment, max_l
   local delimiter_scores = {} ---@type table<string, number> -- Store scores for each delimiter
 
   for _, delimiter in ipairs(delimiters) do
-    local consistency_score =
-      M._calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
+    local consistency_score = calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
     delimiter_scores[delimiter] = consistency_score
   end
 
@@ -504,18 +441,6 @@ function M.buf_detect_delimiter(bufnr, quote_char, comment, max_lookahead, candi
   n_samples = n_samples or DEFAULT_BUF_N_SAMPLES
   local sample_lines = vim.api.nvim_buf_get_lines(bufnr, 0, n_samples, false)
   return M.detect_delimiter(sample_lines, candidates, quote_char, comment, max_lookahead)
-end
-
---- Detects the quote character for a buffer by sampling lines
----@param bufnr integer Buffer number to analyze
----@param candidates string[]? Possible quote characters to check
----@param n_samples integer? Number of lines to sample
----@return string quote_char The detected quote character
----@return table<string, number> scores The scores for quote char
-function M.buf_detect_quote_char(bufnr, candidates, n_samples)
-  n_samples = n_samples or DEFAULT_BUF_N_SAMPLES
-  local sample_lines = vim.api.nvim_buf_get_lines(bufnr, 0, n_samples, false)
-  return M.detect_quote_char(sample_lines, candidates)
 end
 
 --- Detects the header row for a buffer by sampling lines

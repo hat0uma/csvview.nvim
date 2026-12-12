@@ -31,7 +31,6 @@ local SEM_MAX_COUNT = 0x7FFFFFFF
 ---@field CloseHandle fun(h: ffi.cdata*): integer
 
 ---@class CsvView.Semaphore
----@field backend fun(self: CsvView.Semaphore): CsvView.Semaphore.Backend
 ---@field post fun(self: CsvView.Semaphore)
 ---@field wait fun(self: CsvView.Semaphore)
 ---@field trywait fun(self: CsvView.Semaphore): boolean
@@ -92,11 +91,6 @@ function UvSemaphore.new(count)
     _closed = false,
     _uv_sem = uv_sem,
   }, UvSemaphore)
-end
-
----@return CsvView.Semaphore.Backend
-function UvSemaphore:backend()
-  return "uv"
 end
 
 function UvSemaphore:post()
@@ -206,11 +200,6 @@ function Win32Semaphore.new(count)
     _closed = false,
     _handle = handle,
   }, Win32Semaphore)
-end
-
----@return CsvView.Semaphore.Backend
-function Win32Semaphore:backend()
-  return "win32"
 end
 
 function Win32Semaphore:post()
@@ -385,11 +374,6 @@ function PosixSemaphore.new(count)
     _pollfd = pollfd,
     _token_buf = token_buf,
   }, PosixSemaphore)
-end
-
----@return CsvView.Semaphore.Backend
-function PosixSemaphore:backend()
-  return "posix"
 end
 
 function PosixSemaphore:post()

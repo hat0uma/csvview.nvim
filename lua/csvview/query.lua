@@ -2,9 +2,7 @@
 --- Lines are 1-based. Byte columns are 0-based, with exclusive range ends.
 local Store = require("csvview.store")
 
-local M = {
-  KIND = { COMMENT = Store.COMMENT, SINGLE = Store.SINGLE, ML_START = Store.ML_START, ML_CONT = Store.ML_CONT },
-}
+local M = {}
 
 function M.record_range(metrics, lnum)
   local store = metrics._store
@@ -160,61 +158,14 @@ function M.field_outer_range(metrics, lnum, col_idx)
   return sr, sc, er, ec
 end
 
-function M.field_inner_range(metrics, bufnr, lnum, col_idx, quote_byte)
-  local sr, sc, er, ec = M.field_range(metrics, lnum, col_idx)
-  if not sr or not quote_byte or ec == 0 or (sr == er and ec - sc < 2) then
-    return sr, sc, er, ec
-  end
-
-  local first = vim.api.nvim_buf_get_lines(bufnr, sr - 1, sr, true)[1]
-  if first:byte(sc + 1) ~= quote_byte then
-    return sr, sc, er, ec
-  end
-  -- Metrics guarantee the opening quote continues through to the last
-  -- segment. On that line, the first unescaped quote must end the field.
-  local last = sr == er and first or vim.api.nvim_buf_get_lines(bufnr, er - 1, er, true)[1]
-  local pos = sr == er and sc + 2 or 1
-  while pos <= ec do
-    if last:byte(pos) == quote_byte then
-      if pos == ec then
-        return sr, sc + 1, er, ec - 1
-      elseif last:byte(pos + 1) == quote_byte then
-        pos = pos + 1
-      else
-        break
-      end
-    end
-    pos = pos + 1
-  end
-  return sr, sc, er, ec
-end
-
 function M.row_idx(metrics, lnum)
   if lnum >= 1 and lnum % 1 == 0 then
-    return metrics:get_logical_row_idx(lnum)
+    return metrics._store:physical_to_logical(lnum)
   end
 end
 
 function M.lnum(metrics, row_idx)
-  return metrics:get_physical_line_number(row_idx)
-end
-
-local function next_segment(state, lnum)
-  local metrics, store, col_idx = state.metrics, state.store, state.col_idx
-  for line = lnum + 1, state.last do
-    local _, count, skipped = store:line(line)
-    local index = col_idx - skipped
-    if index >= 1 and index <= count then
-      return line, metrics:field_bounds(line, index)
-    end
-  end
-end
-
-function M.iter_column(metrics, col_idx, l1, l2)
-  local store = metrics._store
-  return next_segment,
-    { metrics = metrics, store = store, col_idx = col_idx, last = math.min(l2, store.nlines) },
-    math.max(1, l1) - 1
+  return metrics._store:logical_to_physical(row_idx)
 end
 
 local function next_record(state, row_idx)

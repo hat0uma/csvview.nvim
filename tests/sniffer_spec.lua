@@ -106,52 +106,6 @@ describe("csvview.sniffer", function()
     end)
   end)
 
-  describe("detect_quote_char", function()
-    it("should detect double quote character", function()
-      local lines = {
-        '"name","age","city"',
-        '"John","25","New York"',
-        '"Jane","30","Los Angeles"',
-      }
-
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
-      assert.equals('"', quote_char)
-    end)
-
-    it("should detect single quote character", function()
-      local lines = {
-        "'name','age','city'",
-        "'John','25','New York'",
-        "'Jane','30','Los Angeles'",
-      }
-
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
-      assert.equals("'", quote_char)
-    end)
-
-    it("should handle escaped quotes", function()
-      local lines = {
-        '"name","message"',
-        '"John","He said ""Hello"""',
-        '"Jane","She replied ""Hi"""',
-      }
-
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
-      assert.equals('"', quote_char)
-    end)
-
-    it("should return default quote char for no quotes", function()
-      local lines = {
-        "name,age,city",
-        "John,25,New York",
-        "Jane,30,Los Angeles",
-      }
-
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
-      assert.equals('"', quote_char)
-    end)
-  end)
-
   describe("detect_header", function()
     it("should detect header with numeric data", function()
       local lines = {
@@ -340,7 +294,7 @@ describe("csvview.sniffer", function()
   end)
 
   describe("integrated detection", function()
-    it("should detect all dialect components", function()
+    it("should detect delimiter and header", function()
       local lines = {
         '"name","age","city"',
         '"John",25,"New York"',
@@ -348,13 +302,12 @@ describe("csvview.sniffer", function()
         '"Bob",35,"Chicago"',
       }
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals(",", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
 
@@ -366,13 +319,12 @@ describe("csvview.sniffer", function()
         "Bob\t35\tChicago",
       }
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals("\t", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
 
@@ -384,13 +336,12 @@ describe("csvview.sniffer", function()
         'Bob,35,"789 Pine Rd, Chicago, IL",78.9',
       }
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals(",", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
   end)
@@ -399,39 +350,36 @@ describe("csvview.sniffer", function()
     it("should work with test.csv fixture", function()
       local lines = testutil.readlines("tests/fixtures/test.csv")
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals(",", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
 
     it("should work with test.tsv fixture", function()
       local lines = testutil.readlines("tests/fixtures/test.tsv")
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals("\t", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
 
     it("should work with minimal.csv fixture", function()
       local lines = testutil.readlines("tests/fixtures/minimal.csv")
 
-      local quote_char = sniffer.detect_quote_char(lines, { '"', "'" })
+      local quote_char = '"'
       local delimiter =
         sniffer.detect_delimiter(lines, { ",", "\t", ";", "|" }, quote_char, is_comment, opts.max_lookahead)
       local header_lnum = sniffer.detect_header(lines, delimiter, quote_char, is_comment, opts.max_lookahead)
 
       assert.equals(",", delimiter)
-      assert.equals('"', quote_char)
       assert.equals(1, header_lnum)
     end)
   end)

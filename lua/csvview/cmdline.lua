@@ -26,14 +26,6 @@ function Cmdline:new(vars)
   return o
 end
 
---- Add a new option variable to the parser
---- @param name string The name of the option
---- @param set Csvview.Cmdline.VarSetter A function to set the option value
---- @param candidates string[]? A list of completion candidates
-function Cmdline:add_var(name, set, candidates)
-  table.insert(self.vars, { name = name, set = set, candidates = candidates })
-end
-
 --- Parse command-line arguments and set the options
 ---@param args string The command-line arguments to parse.
 ---@param options table? default option table to set the parsed values

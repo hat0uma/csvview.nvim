@@ -127,7 +127,7 @@ local function render_lines(self, top_lnum, bot_lnum, context)
         local leading_pad = kind == Store.ML_CONT
         if nf > 0 then
           local unterminated_col = self:_unterminated_column(lnum, kind, terminated)
-          local segs, seg_count = metrics:_segments_fast(lnum, kind, bptr)
+          local segs, seg_count = metrics:_segments(lnum, kind, bptr)
           local limit = min(nf, seg_count)
           local row = lnum - 1
           for i = 1, limit do
@@ -416,10 +416,6 @@ function View:invalidate_range(first, last)
   self:_forget_rendered(first, last)
 end
 
-function View:clear_line(lnum)
-  self:invalidate_range(lnum, lnum)
-end
-
 function View:on_lines(first, prev_last, last, splice_at_column_zero, defer_clear)
   local replaced_marks = prev_last > first and self:_forget_rendered(first + 1, prev_last)
   local delta = last - prev_last
@@ -573,7 +569,7 @@ end
 
 function View:_unterminated_column(lnum, kind, terminated)
   if (kind == Store.ML_START or kind == Store.ML_CONT) and not terminated then
-    local _, end_lnum = self.metrics:get_logical_row_range(lnum)
+    local _, end_lnum = self.metrics._store:record_range(lnum)
     local end_kind, nf, skipped = self.metrics:line_info(end_lnum)
     assert(end_kind == Store.ML_CONT)
     return skipped + nf
