@@ -164,6 +164,8 @@ pcall(ffi.cdef, "int linetabsize_col(int startcol, const uint8_t *s);")
 local has_linetabsize, linetabsize_col = pcall(function()
   return ffi.C.linetabsize_col
 end)
+-- Only called when `has_linetabsize` is true.
+---@cast linetabsize_col fun(startcol: integer, s: ffi.cdata*): integer
 -- Keep the capacity outside the hot path's ffi.sizeof on variable-length arrays.
 local capacity = 8192
 local scratch = ffi.new("uint8_t[?]", capacity)

@@ -21,7 +21,27 @@ local holders_t = ffi.typeof("uint32_t[?]")
 local i32 = ffi.typeof("int32_t[?]")
 local placeholder = ffi.new(line_t, { kind = SINGLE, flags = PLACEHOLDER })
 
+---@class CsvView.Store.Block
+---@field lines? ffi.cdata* line_t[CAP], allocated once the block holds a real (non-uniform) row
+---@field all_placeholder boolean
+---@field uniform_nf? integer
+---@field n integer
+---@field ncont integer
+---@field holders ffi.cdata* uint32_t[HOLDER_WORDS]
+---@field bmax? ffi.cdata* int32_t[bmax_cap], 0-based per-column maxima
+---@field bmax_cap integer
+---@field bnc integer
+---@field stale boolean
+
 ---@class CsvView.Store
+---@field delim_len integer
+---@field blocks CsvView.Store.Block[]
+---@field nlines integer
+---@field ncont integer
+---@field _lp integer[] First line number of each block (valid from 1 to `_dirty_from - 1`)
+---@field _cp integer[] Continuation lines before each block
+---@field _dirty_from? integer First block whose prefixes need recomputing
+---@field _uniform boolean Every block but the last is full, so lines map to blocks arithmetically
 local Store = {
   CAP = CAP,
   COMMENT = COMMENT,
@@ -33,6 +53,8 @@ local Store = {
 }
 Store.__index = Store
 
+---@param all_placeholder? boolean
+---@return CsvView.Store.Block
 local function new_block(all_placeholder)
   return {
     lines = nil,
@@ -48,23 +70,32 @@ local function new_block(all_placeholder)
   }
 end
 
+---@param block CsvView.Store.Block
+---@param i integer 0-based slot
+---@return boolean
 local function holder_get(block, i)
   return band(block.holders[rshift(i, 5)], lshift(1, band(i, 31))) ~= 0
 end
 
+---@param block CsvView.Store.Block
+---@param i integer 0-based slot
 local function holder_set(block, i)
   local w = rshift(i, 5)
   block.holders[w] = bor(block.holders[w], lshift(1, band(i, 31)))
 end
 
+---@param block CsvView.Store.Block
+---@param i integer 0-based slot
 local function holder_clear(block, i)
   local w = rshift(i, 5)
   block.holders[w] = band(block.holders[w], bnot(lshift(1, band(i, 31))))
 end
 
+---@param block CsvView.Store.Block
+---@param col integer Number of columns `bmax` must hold
 local function ensure_bmax(block, col)
   if col > block.bmax_cap then
-    local cap = math.max(block.bmax_cap * 2, 32)
+    local cap = math.max(block.bmax_cap * 2, 32) --[[@as integer]]
     while col > cap do
       cap = cap * 2
     end
@@ -80,6 +111,8 @@ local function ensure_bmax(block, col)
   end
 end
 
+---@param block CsvView.Store.Block
+---@return ffi.cdata* lines
 local function materialize_block(block)
   local lines = block.lines
   if lines then
@@ -103,6 +136,9 @@ local function materialize_block(block)
   return lines
 end
 
+---@param block CsvView.Store.Block
+---@param at integer 0-based slot that becomes the first line of the returned tail
+---@return CsvView.Store.Block tail
 local function split_block(block, at)
   local lines = materialize_block(block)
   local tail = new_block(false)
@@ -126,6 +162,10 @@ local function split_block(block, at)
   return tail
 end
 
+---@param block CsvView.Store.Block
+---@param from integer
+---@param n integer
+---@param delta integer
 local function shift_holders_up(block, from, n, delta)
   for i = n - 1, from, -1 do
     if holder_get(block, i) then
@@ -137,6 +177,10 @@ local function shift_holders_up(block, from, n, delta)
   end
 end
 
+---@param block CsvView.Store.Block
+---@param from integer
+---@param n integer
+---@param delta integer
 local function shift_holders_down(block, from, n, delta)
   for i = from, n - 1 do
     if holder_get(block, i) then
@@ -148,6 +192,7 @@ local function shift_holders_down(block, from, n, delta)
   end
 end
 
+---@param block CsvView.Store.Block
 function Store.reset_block_bmax(block)
   if block.bmax and block.bnc > 0 then
     for k = 0, block.bnc - 1 do
@@ -161,7 +206,7 @@ end
 
 --- Fold a row's display widths into `block.bmax` / `block.bnc` and set its holder bit if it
 --- meets or raises any column maximum.
----@param block table
+---@param block CsvView.Store.Block
 ---@param slot integer 0-based line slot within `block`
 ---@param col_offset integer 0-based starting column index (e.g. `skipped` for continuations)
 ---@param widths ffi.cdata* int32_t[]
@@ -179,6 +224,7 @@ function Store.fold_widths(block, slot, col_offset, widths, widths_offset, field
     block.bnc = max_col
   end
   local col_max = block.bmax
+  ---@cast col_max -nil ensure_bmax above allocated it
   local is_holder = false
   for j = 0, field_count - 1 do
     local col_idx = col_offset + j
@@ -200,12 +246,15 @@ Store.ensure_bmax = ensure_bmax
 Store.holder_get = holder_get
 Store.holder_set = holder_set
 
+---@param delim_len integer
+---@return CsvView.Store
 function Store:new(delim_len)
   local obj = setmetatable({ delim_len = delim_len }, self)
   obj:reset()
   return obj
 end
 
+---@param nlines? integer Fill with this many placeholder lines
 function Store:reset(nlines)
   self.blocks = {}
   self.nlines, self.ncont = 0, 0
@@ -217,12 +266,13 @@ function Store:reset(nlines)
   end
 end
 
+---@return boolean
 function Store:is_uniform()
   return self._uniform
 end
 
 --- Copy precomputed column maxima and holder bitmask into `block`.
----@param block table
+---@param block CsvView.Store.Block
 ---@param col_max_src ffi.cdata*? const int32_t*
 ---@param max_cols integer
 ---@param holders_src ffi.cdata* const uint32_t* (HOLDER_WORDS elements)
@@ -355,6 +405,7 @@ function Store:fold_block_widths(block_idx, slot, col_offset, widths, widths_off
   Store.fold_widths(self.blocks[block_idx], slot, col_offset, widths, widths_offset, field_count)
 end
 
+---@param index integer
 function Store:_dirty(index)
   local from = self._dirty_from
   if not from or index < from then
@@ -362,6 +413,8 @@ function Store:_dirty(index)
   end
 end
 
+---@return integer[] lp First line number of each block
+---@return integer[] cp Continuation lines before each block
 function Store:prefixes()
   local lp, cp = self._lp, self._cp
   local from = self._dirty_from
@@ -388,8 +441,13 @@ function Store:prefixes()
   return lp, cp
 end
 
+---@param lnum integer
+---@return CsvView.Store.Block? block nil when `lnum` is out of range
+---@return integer slot 0-based slot within `block`
+---@return integer index 1-based block index
 function Store:locate(lnum)
   if lnum < 1 or lnum > self.nlines or lnum % 1 ~= 0 then
+    ---@diagnostic disable-next-line: missing-return-value
     return nil
   end
   if self._uniform then
@@ -409,6 +467,12 @@ function Store:locate(lnum)
   return self.blocks[low], lnum - lp[low], low
 end
 
+---@param lnum integer
+---@return integer? kind nil when `lnum` is out of range
+---@return integer nf
+---@return integer skipped
+---@return integer aux
+---@return integer flags
 function Store:line(lnum)
   local block, i = self:locate(lnum)
   if block then
@@ -419,11 +483,19 @@ function Store:line(lnum)
     if block.all_placeholder then
       return SINGLE, 0, 0, 0, PLACEHOLDER
     end
-    local line = block.lines[i]
+    -- Neither uniform nor all placeholders, so the block is materialized.
+    local lines = block.lines
+    ---@cast lines -nil
+    local line = lines[i]
     return line.kind, line.nf, line.skipped, line.aux, line.flags
   end
+  ---@diagnostic disable-next-line: missing-return-value
+  return nil
 end
 
+---@param lnum integer
+---@return integer first
+---@return integer last
 function Store:record_range(lnum)
   local kind, _, _, aux = self:line(lnum)
   if not kind then
@@ -441,8 +513,17 @@ function Store:record_range(lnum)
 end
 
 -- Structural commit: stores line metadata (no per-field pools) and tracks holder staleness.
+---@param lnum integer
+---@param kind integer
+---@param aux integer
+---@param skipped integer
+---@param terminated boolean
+---@param nf integer
+---@return CsvView.Store.Block block
+---@return integer slot
 function Store:commit_structure(lnum, kind, aux, skipped, terminated, nf)
   local block, i, index = self:locate(lnum)
+  ---@cast block -nil Callers commit lines that are already in the store
   local lines = materialize_block(block)
   local line = lines[i]
   local old_kind = line.kind
@@ -461,6 +542,8 @@ function Store:commit_structure(lnum, kind, aux, skipped, terminated, nf)
   return block, i
 end
 
+---@param at integer
+---@param count integer
 function Store:insert_placeholders(at, count)
   if count == 0 then
     return
@@ -491,6 +574,7 @@ function Store:insert_placeholders(at, count)
   end
 
   local block, slot, index = self:locate(at)
+  ---@cast block -nil Appends returned above, so `at` is an existing line
   local first = index
   if count > CAP - block.n and count <= CAP / 2 and block.n > 1 then
     local split = math.floor(block.n / 2)
@@ -505,7 +589,7 @@ function Store:insert_placeholders(at, count)
   if count > CAP - block.n and slot < block.n then
     suffix = split_block(block, slot)
   end
-  local take = math.min(count, CAP - block.n)
+  local take = math.min(count, CAP - block.n) --[[@as integer]]
   if not block.all_placeholder then
     local lines = materialize_block(block)
     for i = block.n - 1, slot, -1 do
@@ -534,6 +618,8 @@ function Store:insert_placeholders(at, count)
   self:_dirty(first)
 end
 
+---@param at integer
+---@param count integer
 function Store:remove(at, count)
   if count == 0 then
     return
@@ -544,15 +630,15 @@ function Store:remove(at, count)
   local remaining = count
   while remaining > 0 do
     local block = blocks[index]
-    local take = math.min(remaining, block.n - slot)
+    local take = math.min(remaining, block.n - slot) --[[@as integer]]
     for i = slot, slot + take - 1 do
       if holder_get(block, i) then
         block.stale = true
         holder_clear(block, i)
       end
     end
-    if block.lines then
-      local lines = block.lines
+    local lines = block.lines
+    if lines then
       for i = slot, slot + take - 1 do
         if lines[i].kind == ML_CONT then
           block.ncont = block.ncont - 1
@@ -605,6 +691,9 @@ function Store:remove(at, count)
           left.bnc = right.bnc
         end
         local lb, rb = left.bmax, right.bmax
+        -- `right.bnc > 0` means `rb` exists, and ensure_bmax just allocated `lb`.
+        ---@cast lb -nil
+        ---@cast rb -nil
         for c = 0, right.bnc - 1 do
           if rb[c] > lb[c] then
             lb[c] = rb[c]
@@ -619,8 +708,10 @@ function Store:remove(at, count)
   self:_dirty(math.max(first - 1, 1))
 end
 
+---@param lnum number
+---@return integer? row nil past the last line
 function Store:physical_to_logical(lnum)
-  lnum = math.max(0, math.floor(lnum))
+  lnum = math.max(0, math.floor(lnum)) --[[@as integer]]
   if lnum > self.nlines then
     return nil
   end
@@ -628,11 +719,15 @@ function Store:physical_to_logical(lnum)
     return lnum
   end
   local block, slot, index = self:locate(lnum)
+  ---@cast block -nil `lnum` was bounds-checked above
   local _, cp = self:prefixes()
   local logical = lnum - cp[index]
   if block.ncont > 0 then
+    -- Continuation lines exist only in materialized blocks.
+    local lines = block.lines
+    ---@cast lines -nil
     for i = 0, slot do
-      if block.lines[i].kind == ML_CONT then
+      if lines[i].kind == ML_CONT then
         logical = logical - 1
       end
     end
@@ -640,6 +735,8 @@ function Store:physical_to_logical(lnum)
   return logical
 end
 
+---@param row_idx integer
+---@return integer? lnum nil when `row_idx` is out of range
 function Store:logical_to_physical(row_idx)
   if row_idx < 1 or row_idx > self.nlines - self.ncont or row_idx % 1 ~= 0 then
     return nil
@@ -664,8 +761,11 @@ function Store:logical_to_physical(row_idx)
   if block.ncont == 0 then
     return lp[low] + within - 1
   end
+  -- Continuation lines exist only in materialized blocks.
+  local lines = block.lines
+  ---@cast lines -nil
   for i = 0, block.n - 1 do
-    local kind = block.lines[i].kind
+    local kind = lines[i].kind
     if kind ~= ML_CONT then
       within = within - 1
       if within == 0 then
@@ -673,6 +773,7 @@ function Store:logical_to_physical(row_idx)
       end
     end
   end
+  return nil
 end
 
 return Store

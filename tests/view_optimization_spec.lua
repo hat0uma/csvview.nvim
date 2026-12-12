@@ -1,3 +1,5 @@
+-- These cases inspect the view's private render counter directly.
+---@diagnostic disable: invisible, access-invisible
 local api = vim.api
 local csvview = require("csvview")
 local sticky_columns = require("csvview.sticky_columns")
@@ -7,7 +9,8 @@ local win_overlay = require("csvview.win_overlay")
 local ns = api.nvim_get_namespaces().csv_extmark
 
 describe("view invalidation and eviction", function()
-  local buf, view
+  local buf ---@type integer
+  local view ---@type CsvView.View
 
   local function enable(lines, opts)
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -31,6 +34,7 @@ describe("view invalidation and eviction", function()
   end
 
   local function mark_id(lnum)
+    ---@diagnostic disable-next-line: unnecessary-assert
     return assert(marks_at(lnum)[1])[1]
   end
 
@@ -141,8 +145,9 @@ describe("view invalidation and eviction", function()
   it("clears pending metrics and rebuilds them on the next edit", function()
     enable({ "name,value", "1,xx", "2,yy", "3,zz" })
     local metrics = view.metrics
-    metrics._job._granularity = 1
-    metrics._job._budget_ns = 0
+    local job = assert(metrics._job)
+    job._granularity = 1
+    job._budget_ns = 0
     api.nvim_buf_set_lines(buf, 1, 3, false, { "4,aa", "5,bb" })
     assert.is_true(metrics:is_dirty())
 
@@ -173,7 +178,7 @@ describe("view invalidation and eviction", function()
   it("requests full refresh when widths change or an edit touches a fixed header", function()
     enable({ "aa,bb", "cc,dd", "ee,ff", "gg,hh" }, { header_lnum = 2 })
     local full_refreshes = 0
-    view.clear = function(self)
+    function view:clear()
       full_refreshes = full_refreshes + 1
       return views.View.clear(self)
     end
@@ -189,8 +194,9 @@ describe("view invalidation and eviction", function()
 
   it("tracks edits above the header while an earlier edit is still being parsed", function()
     enable({ "aa,bb", "cc,dd", "ee,ff", "gg,hh", "ii,jj", "kk,ll" }, { header_lnum = 2 })
-    view.metrics._job._granularity = 1
-    view.metrics._job._budget_ns = 0
+    local job = assert(view.metrics._job)
+    job._granularity = 1
+    job._budget_ns = 0
     api.nvim_buf_set_lines(buf, 3, 5, false, { "GG,HH", "II,JJ" })
     assert.is_true(view.metrics:is_dirty())
     api.nvim_buf_set_text(buf, 0, 0, 0, 2, { "AA" })
@@ -242,25 +248,31 @@ describe("view invalidation and eviction", function()
     local parent = api.nvim_get_current_win()
     sticky_header.redraw()
     sticky_columns.redraw()
+    -- Window maps are keyed by window id and may be missing an entry.
+    ---@diagnostic disable-next-line: unnecessary-assert
     local header = assert(sticky_header._sticky_header_wins[parent])
+    ---@diagnostic disable-next-line: unnecessary-assert
     local columns = assert(sticky_columns._sticky_columns_wins[parent])
+    ---@diagnostic disable-next-line: unnecessary-assert
     assert(sticky_columns._corner_wins[parent])
 
     local configure = api.nvim_win_set_config
     local setup_header = win_overlay.setup_overlay_win_options
     local setup_view = view.setup_window
     local configs, header_setups, view_setups = 0, 0, 0
+    ---@diagnostic disable-next-line: duplicate-set-field
     api.nvim_win_set_config = function(...)
       configs = configs + 1
       return configure(...)
     end
+    ---@diagnostic disable-next-line: duplicate-set-field
     win_overlay.setup_overlay_win_options = function(...)
       header_setups = header_setups + 1
       return setup_header(...)
     end
-    view.setup_window = function(...)
+    function view:setup_window(...)
       view_setups = view_setups + 1
-      return setup_view(...)
+      return setup_view(self, ...)
     end
     local ok, err = pcall(function()
       sticky_header.redraw()
@@ -270,8 +282,8 @@ describe("view invalidation and eviction", function()
       sticky_header.redraw()
       assert.is_true(vim.wo[header].relativenumber)
       assert.equals(1, header_setups)
-      local wanted = view:pinned_width(1) + 4
-      view.opts.view.spacing = view.opts.view.spacing + 4
+      local wanted = assert(view:pinned_width(1)) + 4
+      view.opts.view.spacing = (view.opts.view.spacing + 4) --[[@as integer]]
       sticky_columns.redraw()
       assert.equals(wanted, api.nvim_win_get_width(columns))
       assert.equals(0, view_setups)

@@ -7,6 +7,12 @@ local hrtime = vim.uv.hrtime
 ---@field with_context? fun(self: CsvView.Scheduler.Task, fn: fun(): boolean): boolean
 
 ---@class CsvView.Scheduler.Job
+---@field _task CsvView.Scheduler.Task
+---@field _granularity integer Units passed to each step()
+---@field _budget_ns number Time budget of one slice
+---@field _generation integer Bumped by wake(); stale slices compare against it
+---@field _active boolean
+---@field _flushing? boolean
 local Job = {}
 Job.__index = Job
 
@@ -51,7 +57,7 @@ function Job:_run_slice(generation)
     return
   end
   if not ok then
-    self:_finish(util.format_error(done))
+    self:_finish(util.format_error(done --[[@as CsvView.Error]]))
   elseif done then
     self:_finish()
   else
@@ -82,7 +88,7 @@ function Job:flush()
       local generation = self._generation
       local ok, err = xpcall(self._step_slice, util.wrap_stacktrace, self, generation, math.huge)
       if self._active and generation == self._generation then
-        self:_finish(not ok and util.format_error(err) or nil)
+        self:_finish(not ok and util.format_error(err --[[@as CsvView.Error]]) or nil)
       end
     end
   end)

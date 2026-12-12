@@ -45,7 +45,7 @@ local function calculate_consistency_score(sample_lines, delimiter, quote_char, 
   end
 
   -- Calculate variance
-  local variance = 0
+  local variance = 0.0
   for _, count in ipairs(field_counts) do
     variance = variance + (count - avg_fields) ^ 2
   end
@@ -211,7 +211,7 @@ end
 ---@return number standard_deviation The standard deviation of the values
 ---@return number mean The average of the values
 local function calc_stddev(func, array, start_index)
-  local total = 0
+  local total = 0.0
   local count = 0
 
   for i = start_index or 1, #array do
@@ -224,7 +224,7 @@ local function calc_stddev(func, array, start_index)
   end
 
   local mean = total / count
-  local variance = 0
+  local variance = 0.0
 
   for i = start_index or 1, #array do
     variance = variance + (mean - func(array[i])) ^ 2
@@ -351,17 +351,18 @@ function M.detect_header(sample_lines, delimiter, quote_char, opts)
   -- transpose the data to analyze columns
   local transposed = transpose_fields(data)
 
-  local total_evidence = 0
+  local total_evidence = 0.0
   for col_idx, column_data in ipairs(transposed) do
     local first = column_data[1]
-    local evidence = { --- @type CsvView.Sniffer.ColumnEvidence
+    ---@type CsvView.Sniffer.ColumnEvidence
+    local evidence = {
       col_idx = col_idx,
       first_value = first,
       type_score = 0,
       length_score = 0,
       score = 0,
       detected_type = nil,
-      length_stats = { val = 0, min = 0, max = 0 },
+      length_stats = { val = 0, min = 0, max = 0, mean = 0 },
     }
 
     -- Heuristic 1: Check for type mismatch

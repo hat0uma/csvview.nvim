@@ -251,7 +251,7 @@ function Parser:_ensure_segs(need)
       cap = cap * 2
     end
     local grown = seg_t(cap)
-    ffi.copy(grown, self._segs, ffi.sizeof(self._segs))
+    ffi.copy(grown, self._segs, ffi.sizeof(self._segs) --[[@as integer]])
     self._segs = grown
     self._seg_cap = cap
   end
@@ -517,15 +517,22 @@ end
 ---@field start_pos integer 1-based byte position in the first physical line of the field
 ---@field text string|string[] Physical fragments for multiline fields, otherwise a string
 
+---@param fields CsvView.Parser.FieldInfo[]
+---@param col integer
+---@param ptr ffi.cdata* const uint8_t* of the physical line
+---@param seg ffi.cdata* segment with 0-based `offset` / `end_offset`
 local function append_field(fields, col, ptr, seg)
-  local text = ffi.string(ptr + seg.offset, seg.end_offset - seg.offset)
+  local text = ffi.string(ptr + seg.offset, (seg.end_offset - seg.offset) --[[@as integer]])
   local field = fields[col]
   if not field then
     fields[col] = { start_pos = seg.offset + 1, text = text }
-  elseif type(field.text) == "table" then
-    table.insert(field.text, text)
   else
-    field.text = { field.text, text }
+    local existing = field.text
+    if type(existing) == "table" then
+      table.insert(existing, text)
+    else
+      field.text = { existing, text }
+    end
   end
 end
 

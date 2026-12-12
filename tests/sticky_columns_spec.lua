@@ -137,7 +137,7 @@ describe("sticky_columns", function()
 
     local winid = get_sticky_columns_win()
     assert(winid)
-    local border = vim.api.nvim_win_get_config(winid).border
+    local border = assert(vim.api.nvim_win_get_config(winid).border)
     assert.are.same({ ".", "CsvViewStickyColumnsSeparator" }, border[4])
 
     csvview.disable(bufnr)
@@ -156,7 +156,7 @@ describe("sticky_columns", function()
 
     local view = require("csvview.view").get(bufnr)
     assert(view)
-    local expected = view:pinned_width(1) + 1
+    local expected = assert(view:pinned_width(1)) + 1
     assert.are.equal(expected, vim.api.nvim_get_option_value("sidescrolloff", { win = winid, scope = "local" }))
 
     csvview.disable(bufnr)

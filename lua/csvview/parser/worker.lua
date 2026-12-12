@@ -1,7 +1,9 @@
 local Store = require("csvview.store")
 
 -- Verify fixed ABI constants used inside the upvalue-free worker factory match Store.
+---@diagnostic disable-next-line: unnecessary-assert
 assert(Store.COMMENT == 0 and Store.SINGLE == 1 and Store.ML_START == 2 and Store.ML_CONT == 3)
+---@diagnostic disable-next-line: unnecessary-assert
 assert(Store.TERMINATED == 1 and Store.CAP == 1024)
 
 ---@class CsvView.ScanJob : ffi.cdata*
@@ -453,7 +455,7 @@ function M.create_handler(ffi_t)
     local col_offset = first_line_fields > 1 and (first_line_fields - 1) or 0
     for offset = 1, cont_lines do
       local cont_row = rec_start + offset
-      local row_fields = multiline_field_counts[offset]
+      local row_fields = multiline_field_counts[offset] ---@type integer
       write_row(cont_row, ML_CONT_KIND, row_fields, offset, col_offset, row_flags)
       if not fold_row_widths(cont_row, col_offset, widths_offset, row_fields) then
         return rec_start + cont_lines + 1, pos, false

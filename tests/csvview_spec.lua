@@ -70,11 +70,11 @@ describe("csvview", function()
               -- change line
               for _, change in ipairs(case.changes) do
                 if change.type == "modify" then
-                  vim.api.nvim_buf_set_lines(bufnr, change.line - 1, change.line, false, { change.after })
+                  vim.api.nvim_buf_set_lines(bufnr, change.line - 1, change.line, false, { assert(change.after) })
                 elseif change.type == "delete" then
                   vim.api.nvim_buf_set_lines(bufnr, change.line - 1, change.line, true, {})
                 elseif change.type == "insert" then
-                  vim.api.nvim_buf_set_lines(bufnr, change.line - 1, change.line - 1, false, { change.after })
+                  vim.api.nvim_buf_set_lines(bufnr, change.line - 1, change.line - 1, false, { assert(change.after) })
                 end
                 testutil.yield_next_loop(co)
               end
@@ -191,8 +191,12 @@ describe("csvview", function()
     config.setup()
     csvview.setup()
     local ns = vim.api.nvim_get_namespaces()["csv_extmark"]
-    local saved_ambiwidth, saved_fillchars, saved_listchars, saved_cellwidths
-    local bufs, extra_wins
+    local saved_ambiwidth ---@type "single"|"double"
+    local saved_fillchars ---@type string
+    local saved_listchars ---@type string
+    local saved_cellwidths ---@type any[]
+    local bufs ---@type integer[]
+    local extra_wins ---@type integer[]
 
     before_each(function()
       saved_ambiwidth = vim.o.ambiwidth

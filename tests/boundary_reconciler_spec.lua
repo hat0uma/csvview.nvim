@@ -6,6 +6,13 @@ local ffi = require("ffi")
 
 local CAP = Store.CAP
 
+--- `bmax` is allocated once a block holds a real record, which every case below sets up.
+---@param block CsvView.Store.Block
+---@return ffi.cdata*
+local function block_bmax(block)
+  return assert(block.bmax)
+end
+
 ---@param lines string[]
 ---@param parser_opts? table
 ---@return CsvView.Parser, CsvView.Store
@@ -18,7 +25,7 @@ local function make_env(lines, parser_opts)
       max_lookahead = 50,
     }, parser_opts or {}),
   })
-  local parser = Parser.new(lines, opts.parser, opts.parser.quote_char, opts.parser.delimiter)
+  local parser = Parser.new(lines, opts.parser, opts.parser.quote_char, opts.parser.delimiter --[[@as string]])
   local store = Store:new(1)
   store:reset(#lines)
   return parser, store
@@ -38,7 +45,7 @@ end
 
 describe("parser.boundary_reconciler", function()
   it("folds slow_rows widths on clean speculation hits without re-scanning other rows", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, CAP do
       lines[i] = "a,bb,ccc"
     end
@@ -60,12 +67,12 @@ describe("parser.boundary_reconciler", function()
     assert.equals(CAP, scanned)
     assert.is_false(mostly_missed)
     -- "日本語テスト" has display width 12
-    assert.equals(12, store.blocks[1].bmax[0])
+    assert.equals(12, block_bmax(store.blocks[1])[0])
     assert.is_true(Store.holder_get(store.blocks[1], 9))
   end)
 
   it("handles force_repair blocks without leaving placeholders", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, CAP + 20 do
       lines[i] = string.format("r%d,val_%d", i, i)
     end
@@ -92,7 +99,7 @@ describe("parser.boundary_reconciler", function()
   end)
 
   it("resets and repairs a mis-speculated block (need_open ~= guessed_open)", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, CAP + 20 do
       lines[i] = "a,b,c"
     end
@@ -124,7 +131,7 @@ describe("parser.boundary_reconciler", function()
     assert.is_false(mostly_missed)
 
     -- Bogus bmax from mis-speculated block 2 must have been wiped by store:reset_block
-    assert.is_true(store.blocks[2].bmax[0] < 99)
+    assert.is_true(block_bmax(store.blocks[2])[0] < 99)
     local k_start, _, _, aux_start = store:line(CAP)
     local k_mid = store:line(CAP + 1)
     local k_end, nf_end = store:line(CAP + 2)
@@ -136,7 +143,7 @@ describe("parser.boundary_reconciler", function()
   end)
 
   it("handles open boundary match vs mismatch (rec_end ~= expected_end) and marks block stale on mismatch", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, CAP + 20 do
       lines[i] = "a,b"
     end
@@ -180,7 +187,7 @@ describe("parser.boundary_reconciler", function()
   it(
     "handles repaired multiline spilling into next block (both match and mismatch) and trailing slice spill",
     function()
-      local lines = {}
+      local lines = {} ---@type string[]
       for i = 1, CAP * 2 + 10 do
         lines[i] = "a,b"
       end
@@ -214,7 +221,7 @@ describe("parser.boundary_reconciler", function()
 
   it("reports mostly_missed when more than 75% of >= 8 blocks miss", function()
     local num_blocks = 8
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, CAP * num_blocks do
       lines[i] = "a,b"
     end

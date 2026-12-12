@@ -12,6 +12,9 @@ pcall(ffi.cdef, "int ml_get_buf_len(void *buf, int32_t lnum);")
 local ok, get_line, get_len = pcall(function()
   return C.ml_get_buf, C.ml_get_buf_len
 end)
+-- Only called once the memline ABI probe has succeeded.
+---@cast get_line fun(buf: ffi.cdata*, lnum: integer): ffi.cdata*
+---@cast get_len fun(buf: ffi.cdata*, lnum: integer): integer
 if not ok then
   M.available = false
 end
@@ -121,17 +124,20 @@ function M.new(input, allow_memline)
   return setmetatable({ bufnr = input, allow_memline = allow_memline }, Reader)
 end
 
+---@return integer
 function Reader:line_count()
-  return self.lines and #self.lines or vim.api.nvim_buf_line_count(self.bufnr)
+  -- A reader without in-memory lines always has a buffer.
+  return self.lines and #self.lines or vim.api.nvim_buf_line_count(self.bufnr --[[@as integer]])
 end
 
 function Reader:invalidate()
   self.cache = nil
 end
 
+---@return ffi.cdata*? buf_ptr nil when lines must be read through the API
 function Reader:buf_ptr()
   if self.allow_memline then
-    return M.get_buf_ptr(self.bufnr)
+    return M.get_buf_ptr(self.bufnr --[[@as integer]])
   end
 end
 
@@ -145,7 +151,8 @@ function Reader:line_ptr(lnum, buf_ptr)
   if self.lines then
     line = self.lines[lnum]
   else
-    if not self.cache or lnum < self.first or lnum >= self.first + #self.cache then
+    local first = self.first
+    if not self.cache or not first or lnum < first or lnum >= first + #self.cache then
       self.cache = M.get_lines(self.bufnr, lnum, CHUNK_SIZE)
       self.first = lnum
     end

@@ -321,6 +321,8 @@ M.defaults = {
   },
 }
 
+--- Merged options; filled by setup(), which runs before any buffer is enabled.
+---@type CsvView.InternalOptions
 ---@diagnostic disable-next-line: missing-fields
 M.options = {}
 
@@ -397,7 +399,7 @@ end
 
 --- Merge two configuration tables.
 ---@param internal CsvView.InternalOptions
----@param user CsvView.Options
+---@param user CsvView.Options|CsvView.InternalOptions
 ---@return CsvView.InternalOptions
 local function merge_config(internal, user)
   local config = vim.tbl_deep_extend("force", internal, user)
@@ -415,7 +417,7 @@ local function merge_config(internal, user)
 end
 
 --- get config
----@param opts? CsvView.Options
+---@param opts? CsvView.Options|CsvView.InternalOptions
 ---@return CsvView.InternalOptions
 function M.get(opts)
   return merge_config(M.options, opts or {})

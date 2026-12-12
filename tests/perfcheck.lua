@@ -3,6 +3,7 @@
 --   nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
 --   PERFCHECK_LINES=100000 PERFCHECK_COLS=20 nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
 --   PERFCHECK_JSON=result.json nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
+--   PERFCHECK_FILE=tests/fixtures/test.csv nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
 --
 -- Environment variables:
 --   PERFCHECK_COLD_ITERS  cold runs (one fresh nvim each)     (default: 5)
@@ -17,6 +18,9 @@
 --   PERFCHECK_CHUNKSIZE   parser.async_chunksize              (default: plugin default)
 --   PERFCHECK_TIMEOUT     timeout per iteration in ms         (default: 60000)
 --   PERFCHECK_JSON        write results as JSON to this path  (optional)
+--   PERFCHECK_FILE        benchmark this file instead of generated data;
+--                         PERFCHECK_LINES / PERFCHECK_COLS are then ignored (optional)
+--   PERFCHECK_PLUGIN_DIR  plugin checkout to test (default: the repository holding this script)
 --
 -- What is measured:
 --   Timing runs (GC running normally, as in real use).
@@ -39,8 +43,10 @@ local uv = vim.uv or vim.loop
 
 -----------------------------------------------------
 -- Make sure the plugin under test is the one in this repository.
-local script_path = debug.getinfo(1, "S").source:sub(2)
-local repo_root = vim.fn.fnamemodify(script_path, ":p:h:h")
+local script_path = assert(debug.getinfo(1, "S")).source:sub(2)
+local plugin_dir = os.getenv("PERFCHECK_PLUGIN_DIR")
+local repo_root = (plugin_dir and plugin_dir ~= "") and vim.fn.fnamemodify(plugin_dir, ":p")
+  or vim.fn.fnamemodify(script_path, ":p:h:h")
 vim.opt.runtimepath:prepend(repo_root)
 for name in pairs(package.loaded) do
   if name == "csvview" or vim.startswith(name, "csvview.") then
@@ -51,11 +57,15 @@ end
 ---Helper to get config from env or default
 ---@param name string
 ---@param default integer?
----@return integer
+---@return integer?
+---@overload fun(name: string, default: integer): integer
 local function get_env_num(name, default)
   local val = tonumber(os.getenv(name))
-  return val or default
+  -- The environment variables hold whole numbers.
+  return (val or default) --[[@as integer?]]
 end
+
+local perfcheck_file = os.getenv("PERFCHECK_FILE") or ""
 
 local cfg = {
   cold_iterations = get_env_num("PERFCHECK_COLD_ITERS", 5),
@@ -69,7 +79,9 @@ local cfg = {
   win_cols = get_env_num("PERFCHECK_WIN_COLS", 200),
   timeout = get_env_num("PERFCHECK_TIMEOUT", 60000),
   json = os.getenv("PERFCHECK_JSON"),
-  opts = { --- @type CsvView.Options
+  file = perfcheck_file ~= "" and vim.fn.fnamemodify(perfcheck_file, ":p") or nil,
+  ---@type CsvView.Options
+  opts = {
     parser = {
       async_chunksize = get_env_num("PERFCHECK_CHUNKSIZE", nil),
     },
@@ -117,6 +129,30 @@ local function generate_lines()
   return lines
 end
 
+---Read `cfg.file` and update cfg.lines / cfg.columns to describe it.
+---@return string[]
+local function read_file_lines()
+  local file = assert(cfg.file)
+  if vim.fn.filereadable(file) ~= 1 then
+    error("PERFCHECK_FILE is not readable: " .. file)
+  end
+  local lines = vim.fn.readfile(file)
+  if lines[1] then
+    lines[1] = lines[1]:gsub("^\239\187\191", "") -- strip UTF-8 BOM
+  end
+  cfg.lines = math.max(#lines - 1, 0)
+  -- Rough column count from the header; only used for the report.
+  local header = lines[1] or ""
+  local delim = select(2, header:gsub("\t", "")) > select(2, header:gsub(",", "")) and "\t" or ","
+  cfg.columns = #vim.split(header, delim, { plain = true })
+  return lines
+end
+
+---@return string[]
+local function load_lines()
+  return cfg.file and read_file_lines() or generate_lines()
+end
+
 ---@class PerfCheck.Stats
 ---@field median number
 ---@field min number
@@ -137,13 +173,13 @@ local function calculate_stats(samples)
   local sorted = vim.deepcopy(samples)
   table.sort(sorted)
 
-  local sum = 0
+  local sum = 0.0
   for _, v in ipairs(sorted) do
     sum = sum + v
   end
   local avg = sum / n
 
-  local sq_sum = 0
+  local sq_sum = 0.0
   for _, v in ipairs(sorted) do
     sq_sum = sq_sum + (v - avg) ^ 2
   end
@@ -205,13 +241,13 @@ require("csvview")
 local CsvViewMetrics = require("csvview.metrics")
 local orig_compute_buffer = CsvViewMetrics.compute_buffer
 ---@diagnostic disable-next-line: duplicate-set-field
-CsvViewMetrics.compute_buffer = function(self, on_end)
-  return orig_compute_buffer(self, function(err)
+function CsvViewMetrics:compute_buffer(on_end)
+  return orig_compute_buffer(self, function(err, flags)
     if self._bufnr == probe.buf then
       probe.parse_done = probe.parse_done or uv.hrtime()
     end
     if on_end then
-      return on_end(err)
+      return on_end(err, flags)
     end
   end)
 end
@@ -239,6 +275,7 @@ vim.notify = function(msg, level, ...)
 end
 
 local function restore_instrumentation()
+  ---@diagnostic disable-next-line: duplicate-set-field
   CsvViewMetrics.compute_buffer = orig_compute_buffer
   vim.notify = orig_notify
   pcall(vim.api.nvim_del_augroup_by_id, probe_augroup)
@@ -327,11 +364,14 @@ local function run_timing(lines)
     end
 
     local scroll = calculate_stats(measure_scroll(buf))
+    -- enable_and_wait() returned without an error, so both callbacks have fired.
+    local attached, attached_cpu, parse_done =
+      assert(probe.attached), assert(probe.attached_cpu), assert(probe.parse_done)
     return {
-      total_ms = (probe.attached - start_time) / 1e6,
-      cpu_ms = (probe.attached_cpu - start_cpu) * 1000,
-      parse_ms = (probe.parse_done - start_time) / 1e6,
-      attach_ms = (probe.attached - probe.parse_done) / 1e6,
+      total_ms = (attached - start_time) / 1e6,
+      cpu_ms = (attached_cpu - start_cpu) * 1000,
+      parse_ms = (parse_done - start_time) / 1e6,
+      attach_ms = (attached - parse_done) / 1e6,
       scroll_ms = scroll.median,
     }
   end)
@@ -420,7 +460,7 @@ local CHILD_RESULT_PREFIX = "PERFCHECK_CHILD_RESULT:"
 local function run_child()
   vim.o.lines = cfg.win_lines
   vim.o.columns = cfg.win_cols
-  local s, err = run_timing(generate_lines())
+  local s, err = run_timing(load_lines())
   io.write(CHILD_RESULT_PREFIX .. vim.json.encode({ sample = s, error = err }) .. "\n")
   io.flush()
   return s ~= nil
@@ -472,8 +512,14 @@ local function run_perfcheck()
   end
 
   local t_gen_start = uv.hrtime()
-  local lines = generate_lines()
-  log("Generated %d lines, %d cols in %.2f ms", cfg.lines, cfg.columns, (uv.hrtime() - t_gen_start) / 1e6)
+  local lines = load_lines()
+  log(
+    "%s %d lines, %d cols in %.2f ms",
+    cfg.file and ("Loaded " .. cfg.file .. ":") or "Generated",
+    cfg.lines,
+    cfg.columns,
+    (uv.hrtime() - t_gen_start) / 1e6
+  )
 
   local failure ---@type string?
 

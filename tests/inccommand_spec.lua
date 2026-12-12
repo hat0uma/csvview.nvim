@@ -1,5 +1,5 @@
 describe("inccommand", function()
-  local chan
+  local chan ---@type integer
 
   local function eval(code)
     return vim.rpcrequest(chan, "nvim_exec_lua", code, {})

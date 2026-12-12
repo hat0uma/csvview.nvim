@@ -16,6 +16,13 @@ local width_mod = require("csvview.width")
 M._setup_done = false
 local pending_attach = {}
 
+--- What was detected when the buffer was enabled; stored in `b:csvview_info` for `:CsvViewInfo`.
+---@class CsvView.Info
+---@field quote_char { text: string, auto_detected: boolean }
+---@field delimiter { text: string, auto_detected: boolean, scores?: table<string, number> }
+---@field header { lnum?: integer, auto_detected: boolean, reason?: string|CsvView.Sniffer.HeaderDetectionReason }
+---@field comments { prefixes?: string[], comment_lines?: integer }
+
 --- check if csv table view is enabled
 ---@param bufnr integer
 ---@return boolean
@@ -31,7 +38,7 @@ end
 --- and enable round trip.
 ---@param bufnr integer
 ---@param view CsvView.View
----@param opts CsvView.Options
+---@param opts CsvView.Options|CsvView.InternalOptions
 local function reapply(bufnr, view, opts)
   local merged = vim.tbl_deep_extend("force", view.opts, opts) --[[@as CsvView.InternalOptions]]
   if not vim.deep_equal(merged.parser, view.opts.parser) then
@@ -59,8 +66,8 @@ end
 --- re-applied to the attached view, and parser options, which decide how the
 --- buffer is split into fields, re-parse it.
 ---@param bufnr integer?
----@param opts CsvView.Options?
-function M.enable(bufnr, opts)
+---@param user_opts CsvView.Options|CsvView.InternalOptions|nil Merged options are accepted too
+function M.enable(bufnr, user_opts)
   if not M._setup_done then
     M.setup()
   end
@@ -69,9 +76,9 @@ function M.enable(bufnr, opts)
 
   local attached = views.get(bufnr)
   if attached then
-    return reapply(bufnr, attached, opts or {})
+    return reapply(bufnr, attached, user_opts or {})
   end
-  opts = config.get(opts) ---@diagnostic disable-line: cast-local-type
+  local opts = config.get(user_opts)
   if pending_attach[bufnr] then
     pending_attach[bufnr]()
   end
@@ -79,7 +86,8 @@ function M.enable(bufnr, opts)
   local quote_char = util.resolve_quote_char(opts)
   local delimiter, delimiter_detected, delimiter_scores = util.resolve_delimiter(bufnr, opts, quote_char)
   local header_lnum, header_detected, header_reason = util.resolve_header_lnum(bufnr, opts, delimiter, quote_char)
-  vim.b[bufnr].csvview_info = { --- @class CsvView.Info
+  ---@type CsvView.Info
+  local info = {
     quote_char = {
       text = quote_char,
       auto_detected = false,
@@ -99,6 +107,7 @@ function M.enable(bufnr, opts)
       comment_lines = opts.parser.comment_lines,
     },
   }
+  vim.b[bufnr].csvview_info = info
 
   -- Create a new CsvView instance
   local on_detach --- @type fun()
@@ -109,9 +118,11 @@ function M.enable(bufnr, opts)
   end, delimiter)
   local cancel_attach
   local update_pending = false
-  local min_edit_first
+  local min_edit_first ---@type integer?
   local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
-  local deferred_first, deferred_last
+  -- Lines whose invalidation waits for extmark splices; both set or both nil.
+  local deferred_first ---@type integer?
+  local deferred_last ---@type integer?
 
   local function resume_view()
     view:unlock()
@@ -120,9 +131,12 @@ function M.enable(bufnr, opts)
     end
   end
 
+  ---@param err? string
+  ---@param flags CsvView.Metrics.UpdateFlags
   local function on_update_end(err, flags)
     update_pending = false
-    local edited_from = min_edit_first
+    -- on_lines records the edit before starting the update that calls back here.
+    local edited_from = min_edit_first --[[@as integer]]
     min_edit_first = nil
     if err == "cancelled" then
       return
@@ -136,7 +150,7 @@ function M.enable(bufnr, opts)
       vim.b[bufnr].csvview_refresh_requested = true
     else
       for _, range in ipairs(flags.changed) do
-        if deferred_first then
+        if deferred_first and deferred_last then
           deferred_first = math.min(deferred_first, range.s)
           deferred_last = math.max(deferred_last, range.e)
         else
@@ -194,7 +208,7 @@ function M.enable(bufnr, opts)
         local at_column_zero = not splice_applied or (bytes_end_row == last and bytes_end_col == 0)
         local defer_clear = deferred_first ~= nil or not splice_applied
         local invalid_end = view:on_lines(first, last, last_updated, at_column_zero, defer_clear)
-        if deferred_first then
+        if deferred_first and deferred_last then
           local delta = last_updated - last
           if deferred_last > last then
             deferred_last = deferred_last + delta
@@ -208,7 +222,7 @@ function M.enable(bufnr, opts)
             local start_line, end_line = deferred_first, deferred_last
             deferred_first, deferred_last = nil, nil
             bytes_tick, bytes_row_delta = nil, nil
-            if views.get(bufnr) == view then
+            if start_line and end_line and views.get(bufnr) == view then
               view:invalidate_range(start_line, end_line)
               if not metrics:is_dirty() then
                 resume_view()
@@ -317,7 +331,7 @@ end
 
 --- toggle csv table view
 ---@param bufnr integer?
----@param opts CsvView.Options?
+---@param opts CsvView.Options|CsvView.InternalOptions|nil
 function M.toggle(bufnr, opts)
   bufnr = util.resolve_bufnr(bufnr)
   if M.is_enabled(bufnr) then
@@ -328,7 +342,7 @@ function M.toggle(bufnr, opts)
 end
 
 --- Register autocmds
----@param autocmds { event: string|string[], pattern?: string|string[], callback: fun(args: vim.api.keyset.create_autocmd.callback_args) }[]
+---@param autocmds { event: vim.api.keyset.events|vim.api.keyset.events[], pattern?: string|string[], callback: fun(args: vim.api.keyset.create_autocmd.callback_args) }[]
 ---@param group string|integer
 local function register_autocmds(autocmds, group)
   for _, au in ipairs(autocmds) do

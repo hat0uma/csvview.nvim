@@ -8,8 +8,10 @@ local snapshot = require("tests.metrics_snapshot")
 local views = require("csvview.view")
 
 describe("incremental metrics", function()
-  local buf, run, attach_observer
-  local opts
+  local buf ---@type integer
+  local run ---@type fun(task: CsvView.Scheduler.Task, opts: table): CsvView.Scheduler.Job
+  local attach_observer ---@type integer?
+  local opts ---@type CsvView.InternalOptions
 
   before_each(function()
     run = scheduler.run
@@ -39,7 +41,7 @@ describe("incremental metrics", function()
     assert(vim.wait(2000, function()
       return csvview.is_enabled(buf)
     end))
-    return views.get(buf)
+    return assert(views.get(buf))
   end
 
   local function compare(view, message)
@@ -75,6 +77,8 @@ describe("incremental metrics", function()
     compare(view, "reach the quote lookahead limit")
 
     local seed = 57241
+    ---@param limit integer
+    ---@return integer
     local function random(limit)
       seed = seed * 48271 % 2147483647
       return seed % limit + 1
@@ -83,7 +87,7 @@ describe("incremental metrics", function()
       local count = api.nvim_buf_line_count(buf)
       local first = random(count) - 1
       local action = random(3)
-      local last = action == 1 and first or math.min(first + random(3), count)
+      local last = action == 1 and first or math.min(first + random(3), count) --[[@as integer]]
       local replacement = {}
       if action ~= 2 then
         for _ = 1, random(3) do
@@ -110,6 +114,7 @@ describe("incremental metrics", function()
 
   local function one_step_per_slice()
     opts.parser.async_chunksize = 1
+    ---@diagnostic disable-next-line: duplicate-set-field
     scheduler.run = function(task, options)
       options.budget_ns = 0
       return run(task, options)
@@ -144,18 +149,19 @@ describe("incremental metrics", function()
     vim.wo.wrap = true
     local parser = Parser.new(buf, opts.parser, '"', ",")
     local metrics = Metrics:new(buf, opts, parser)
+    ---@diagnostic disable-next-line: duplicate-set-field
     parser.scan_record = function()
       assert.is_false(vim.wo.wrap)
       error("simulated scan failure")
     end
-    local failure
+    local failure ---@type string?
     metrics:compute_buffer(function(err)
       assert.is_true(vim.wo.wrap)
       failure = err
     end)
     metrics:flush()
     metrics:dispose()
-    assert.matches("simulated scan failure", failure)
+    assert.matches("simulated scan failure", tostring(failure))
   end)
 
   it("uses the CSV window's tab stops after switching windows during a scan", function()
@@ -173,7 +179,7 @@ describe("incremental metrics", function()
       assert(vim.wait(2000, function()
         return csvview.is_enabled(buf)
       end))
-      local metrics = views.get(buf).metrics
+      local metrics = assert(views.get(buf)).metrics
       assert.equals(3, metrics:column_width(2))
       assert.equals(3, metrics:_segments(3)[1].display_width)
       assert.equals(win, api.nvim_get_current_win())
@@ -194,7 +200,7 @@ describe("incremental metrics", function()
     assert(vim.wait(2000, function()
       return csvview.is_enabled(buf)
     end))
-    local metrics = views.get(buf).metrics
+    local metrics = assert(views.get(buf)).metrics
     assert.equals(2, metrics:column_width(2))
     assert.equals(2, metrics:_segments(3)[1].display_width)
     assert.is_true(vim.wo.wrap)
@@ -316,7 +322,7 @@ describe("incremental metrics", function()
     local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
     metrics:compute_buffer()
     metrics:flush()
-    local flags
+    local flags ---@type CsvView.Metrics.UpdateFlags
     api.nvim_buf_set_lines(buf, 9, 12, false, { "row10,99", "row11,99", "row12,99" })
     metrics:update(9, 12, 12, function(err, result)
       assert.is_nil(err)
@@ -325,7 +331,7 @@ describe("incremental metrics", function()
       metrics:flush()
     end)
     api.nvim_buf_set_lines(buf, 199, 200, false, { "row200,999" })
-    local second_flags
+    local second_flags ---@type CsvView.Metrics.UpdateFlags
     metrics:update(199, 200, 200, function(err, result)
       assert.is_nil(err)
       second_flags = result
@@ -377,6 +383,8 @@ describe("incremental metrics", function()
     one_step_per_slice()
     local corpus = { 'a,"open', 'end",b', "# comment", '""', "one,two", "", 'a,"b","c' }
     local seed = 370819
+    ---@param limit integer
+    ---@return integer
     local function random(limit)
       seed = seed * 48271 % 2147483647
       return seed % limit + 1
@@ -390,7 +398,7 @@ describe("incremental metrics", function()
       for _ = 1, 5 do
         local count = api.nvim_buf_line_count(buf)
         local first = random(count + 1) - 1
-        local last = math.min(first + random(5) - 1, count)
+        local last = math.min(first + random(5) - 1, count) --[[@as integer]]
         local replacement = {}
         for i = 1, random(5) - 1 do
           replacement[i] = corpus[random(#corpus)]
@@ -404,7 +412,7 @@ describe("incremental metrics", function()
 
   it("cancels parse work on disable and unload", function()
     opts.parser.async_chunksize = 1
-    local job
+    local job ---@type CsvView.Scheduler.Job
     local function run_one_step(task, options)
       options.budget_ns = 0
       job = run(task, options)

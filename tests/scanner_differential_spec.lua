@@ -7,7 +7,12 @@ local parallel = require("csvview.parser.parallel")
 local snapshot_metrics = require("tests.metrics_snapshot")
 
 describe("differential parser verification", function()
-  local buf, saved_ambiwidth, saved_fillchars, saved_listchars, saved_wrap, saved_display
+  local buf ---@type integer
+  local saved_ambiwidth ---@type "single"|"double"
+  local saved_fillchars ---@type string
+  local saved_listchars ---@type string
+  local saved_wrap ---@type boolean
+  local saved_display ---@type string
 
   before_each(function()
     config.setup()
@@ -43,7 +48,7 @@ describe("differential parser verification", function()
   local function verify_all_engines(lines, raw_opts, label)
     local opts = config.get(raw_opts or {})
     local quote = opts.parser.quote_char
-    local delim = type(opts.parser.delimiter) == "string" and opts.parser.delimiter or ","
+    local delim = (type(opts.parser.delimiter) == "string" and opts.parser.delimiter or ",") --[[@as string]]
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     local expected = scan_lines(lines, opts, quote, delim)
 
@@ -94,7 +99,7 @@ describe("differential parser verification", function()
   end
 
   it("rereads public API chunks after a splice across the cache boundary", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, 1002 do
       lines[i] = "a,b"
     end
@@ -188,7 +193,7 @@ describe("differential parser verification", function()
   end)
 
   it("matches in-memory input across multi-block pipelined threshold (> 4096 lines)", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     -- 5000 lines exercises 5 Store blocks + native pipelined worker pool (> 4096 rows).
     for i = 1, 5000 do
       if i == 1 then
@@ -230,7 +235,7 @@ describe("differential parser verification", function()
       parts[c] = string.format("col_%02d_value_123", c)
     end
     local wide_row = table.concat(parts, ",")
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, 5000 do
       lines[i] = wide_row
     end
@@ -270,7 +275,7 @@ describe("differential parser verification", function()
       seed = (seed * 48271) % 2147483647
       return (seed % n) + 1
     end
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, nlines do
       local row = {}
       for c = 1, rand(max_cols + 1) - 1 do
@@ -316,7 +321,7 @@ describe("differential parser verification", function()
   it("handles mid-file inserts, splits, deletes, and coalescing across > 1024-line lazy blocks", function()
     local csvview = require("csvview")
     local views = require("csvview.view")
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, 2500 do
       lines[i] = string.format("row_%d,val_%d,%d", i, i, i * 2)
     end
@@ -385,7 +390,7 @@ describe("differential parser verification", function()
   end)
 
   it("recovers cleanly from max_lookahead truncation across a 1024-line block boundary", function()
-    local lines = { "a,b,c" }
+    local lines = { "a,b,c" } ---@type string[]
     for i = 2, 2500 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
     end
@@ -401,7 +406,7 @@ describe("differential parser verification", function()
   end)
 
   it("matches in-memory input on a multiline record spanning 3+ blocks", function()
-    local lines = { "c1,c2,c3" }
+    local lines = { "c1,c2,c3" } ---@type string[]
     for i = 2, 4500 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
     end
@@ -425,7 +430,7 @@ describe("differential parser verification", function()
   it("matches in-memory input under consecutive boundary prediction misses across many blocks", function()
     -- 10 blocks (10,240 lines): keep a multiline quote open across nearly every block boundary
     -- with continuation lines that resemble normal 3-column CSV rows so the predictor guesses the wrong quote state.
-    local lines = { "a,b,c" }
+    local lines = { "a,b,c" } ---@type string[]
     for i = 2, 10240 do
       lines[i] = string.format("x%d,y%d,z%d", i, i, i)
     end
@@ -448,12 +453,12 @@ describe("differential parser verification", function()
     for _, display in ipairs({ "lastline", "lastline,uhex" }) do
       vim.o.display = display
       local snapshot = verify_all_engines(lines, { parser = { delimiter = "," } }, display)
-      local widest = 0
+      local widest = 0 ---@type integer
       api.nvim_buf_call(buf, function()
         for i, row in ipairs(snapshot.rows) do
           local cells = vim.fn.virtcol({ i, "$" }) - 1
           assert.equals(cells, row.fields[1][3])
-          widest = math.max(widest, cells)
+          widest = math.max(widest, cells) --[[@as integer]]
         end
       end)
       assert.equals(widest, snapshot.columns[1])
@@ -461,7 +466,7 @@ describe("differential parser verification", function()
   end)
 
   it("matches in-memory input when force_repair (embedded NUL) mixes with cross-block multiline", function()
-    local lines = { "a,b,c" }
+    local lines = { "a,b,c" } ---@type string[]
     for i = 2, 3500 do
       lines[i] = string.format("row%d,val%d,%d", i, i, i)
     end
@@ -481,7 +486,7 @@ describe("differential parser verification", function()
   end)
 
   it("matches in-memory input when an unclosed quote crosses a block boundary to EOF", function()
-    local lines = { "a,b,c" }
+    local lines = { "a,b,c" } ---@type string[]
     for i = 2, 2100 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
     end
@@ -499,7 +504,7 @@ describe("differential parser verification", function()
     local saved_slice = Metrics._parallel_slice_lines
     Metrics._parallel_slice_lines = Store.CAP * 2 -- 2048 lines per slice -> 3 slices for 5000 lines
     local ok, err = pcall(function()
-      local lines = { "c1,c2,c3" }
+      local lines = { "c1,c2,c3" } ---@type string[]
       for i = 2, 5000 do
         lines[i] = string.format("r%d,日本語%d,%d", i, i, i)
       end
@@ -563,7 +568,7 @@ describe("differential parser verification", function()
   end)
 
   it("does not start parallel scanning for the tail of a small buffer", function()
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, 1500 do
       lines[i] = "a,b,c"
     end
@@ -572,6 +577,7 @@ describe("differential parser verification", function()
     local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
     local saved = parallel.scan_range
     local attempts = 0
+    ---@diagnostic disable-next-line: duplicate-set-field
     parallel.scan_range = function()
       attempts = attempts + 1
       return nil
@@ -591,7 +597,7 @@ describe("differential parser verification", function()
       return
     end
     local cap = require("csvview.store").CAP
-    local lines = {}
+    local lines = {} ---@type string[]
     for i = 1, cap * 5 do
       lines[i] = i <= cap and "a,b" or "abc,京都"
     end
@@ -614,7 +620,7 @@ describe("differential parser verification", function()
     if not parallel.available then
       return
     end
-    local lines = { "c1,c2,c3" }
+    local lines = { "c1,c2,c3" } ---@type string[]
     for i = 2, 5000 do
       lines[i] = string.format("row_%d,日本語_%d,%d", i, i, i * 2)
     end

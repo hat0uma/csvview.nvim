@@ -153,7 +153,7 @@ end
 --- @param lines string[]
 --- @param cases { name:string, cases:{ name:string, cursor:integer[],expected:CsvView.Cursor}[] }[]
 local function run(opts, lines, cases)
-  describe(string.format("get_cursor (delimiter=%s)", opts.parser.delimiter), function()
+  describe(string.format("get_cursor (delimiter=%s)", assert(opts.parser).delimiter), function()
     csvview.setup(opts)
     -- create buffer and set lines
     local bufnr = vim.api.nvim_create_buf(false, true)

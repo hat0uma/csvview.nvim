@@ -31,11 +31,15 @@ function M.field(bufnr, opts)
 
   local lnum, byte_col = unpack(vim.api.nvim_win_get_cursor(winid))
   local col, sr, sc, er, ec = query.field_at(metrics, lnum, byte_col)
-  if not col then
+  if not col or not sr then
     return
   end
   if opts.include_delimiter then
-    sr, sc, er, ec = query.field_outer_range(metrics, lnum, col)
+    local outer_sr, outer_sc, outer_er, outer_ec = query.field_outer_range(metrics, lnum, col)
+    if not outer_sr then
+      return
+    end
+    sr, sc, er, ec = outer_sr, outer_sc, outer_er, outer_ec
   end
   if sr == er and sc >= ec then
     return

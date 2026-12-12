@@ -9,6 +9,8 @@ local function display_width(line, first, last)
   return width.field_width_ptr(ffi.cast("const uint8_t *", line), first, last)
 end
 
+---@param line string
+---@param col? integer
 local function is_number(line, col)
   local opts = config.get()
   local parser = Parser.new({ line .. ";" }, opts.parser, '"', ";")
@@ -78,6 +80,7 @@ describe("parser fields", function()
     -- East Asian Ambiguous width cases
     describe("with ambiwidth", function()
       -- Characters like "├─┤" are East Asian Ambiguous
+      ---@type { str: string, ambiwidth: "single"|"double", expected: integer, desc: string, offset?: integer, endpos?: integer }[]
       local ambi_cases = {
         { str = "├─┤", ambiwidth = "single", expected = 3, desc = "box drawing single" },
         { str = "├─┤", ambiwidth = "double", expected = 6, desc = "box drawing double" },

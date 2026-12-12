@@ -1,6 +1,11 @@
 local Semaphore = require("csvview.semaphore")
 local WorkerPool = require("csvview.worker_pool")
 
+---@class CsvView.Tests.PoolJob
+---@field input integer
+---@field output integer
+---@field fail integer
+
 describe("worker pool", function()
   if not WorkerPool.available then
     return
@@ -28,6 +33,7 @@ describe("worker pool", function()
       it("dispatches jobs in parallel across multiple workers (" .. backend .. " backend)", function()
         local inited = 0
         local freed = 0
+        ---@type CsvView.WorkerPool<CsvView.Tests.PoolJob>
         local pool = assert(WorkerPool.new({
           workers = 4,
           job_cdef = TEST_JOB_CDEF,
@@ -91,6 +97,7 @@ describe("worker pool", function()
   end
 
   it("supports single-worker mode and surfaces worker errors cleanly", function()
+    ---@type CsvView.WorkerPool<CsvView.Tests.PoolJob>
     local pool = assert(WorkerPool.new({
       workers = 1,
       job_cdef = TEST_JOB_CDEF,
@@ -121,6 +128,7 @@ describe("worker pool", function()
   it("signals failed jobs when workers cannot decode the shared configuration", function()
     local encode = vim.mpack.encode
     local calls = 0
+    ---@diagnostic disable-next-line: duplicate-set-field
     vim.mpack.encode = function()
       calls = calls + 1
       return "\xc1" -- Reserved MessagePack byte

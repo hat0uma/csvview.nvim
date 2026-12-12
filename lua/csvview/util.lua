@@ -138,13 +138,13 @@ function M.wrap_stacktrace(err)
   if type(err) == "table" then
     return vim.tbl_deep_extend("keep", err, { stacktrace = debug.traceback("", 2) })
   else
-    return { err = err, stacktrace = debug.traceback("", 2) }
+    return { err = tostring(err), stacktrace = debug.traceback("", 2) }
   end
 end
 
 --- Propagate error with context
 ---@param err string|CsvView.Error|nil
----@param context table<string,any>| nil
+---@param context table?
 function M.error_with_context(err, context)
   if type(err) == "string" then
     err = vim.tbl_deep_extend("keep", { err = err }, context or {})

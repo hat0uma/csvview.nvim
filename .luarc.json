@@ -1,0 +1,25 @@
+{
+  "$comment": "Minimal LuaLS settings. Keep them under Lua so EmmyLua ignores them; .emmyrc.json is the primary config.",
+  "Lua": {
+    "runtime": {
+      "version": "LuaJIT"
+    },
+    "workspace": {
+      "library": [
+        "$VIMRUNTIME"
+      ],
+      "ignoreDir": [
+        "tests/fixtures"
+      ],
+      "checkThirdParty": "Disable"
+    },
+    "diagnostics": {
+      "unusedLocalExclude": [
+        "_*"
+      ],
+      "disable": [
+        "unknown-diag-code"
+      ]
+    }
+  }
+}

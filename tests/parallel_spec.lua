@@ -11,7 +11,7 @@ describe("parallel scan fallback", function()
   end
 
   local new_pool, notify = WorkerPool.new, vim.notify
-  local buf
+  local buf ---@type integer
 
   after_each(function()
     WorkerPool.new = new_pool
@@ -50,6 +50,7 @@ describe("parallel scan fallback", function()
   end
 
   it("reports pool initialization failure once", function()
+    ---@diagnostic disable-next-line: duplicate-set-field
     WorkerPool.new = function()
       return nil
     end
@@ -57,6 +58,7 @@ describe("parallel scan fallback", function()
   end)
 
   it("reports a failed worker job once", function()
+    ---@diagnostic disable-next-line: duplicate-set-field
     WorkerPool.new = function(opts)
       opts.worker_factory = function()
         return function()

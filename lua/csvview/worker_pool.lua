@@ -99,6 +99,8 @@ end
 ---@param slot_done_handle CsvView.Semaphore.Handle
 ---@param any_done_handle CsvView.Semaphore.Handle
 local function pool_worker_main(ctrl_bytes, config_bytes, sem_factory_bc, go_handle, slot_done_handle, any_done_handle)
+  -- Runs in a fresh thread state, so it loads its own copy of ffi.
+  ---@diagnostic disable-next-line: duplicate-require
   local ffi_t = require("ffi")
   ffi_t.cdef([[
     typedef struct {
@@ -214,7 +216,9 @@ function M.new(opts)
     return nil
   end
 
-  local ctrls_bytes = ffi.sizeof("CsvViewWorkerCtrl") * nworkers
+  local ctrls_bytes = (
+    ffi.sizeof("CsvViewWorkerCtrl") --[[@as integer]]
+  ) * nworkers
   local payloads_bytes = job_size * nworkers
   local ctrls_raw = C.malloc(ctrls_bytes)
   local payloads_raw = C.malloc(payloads_bytes)
@@ -286,7 +290,7 @@ function M.new(opts)
 
       self._threads[slot_id + 1] = uv.new_thread(
         pool_worker_main,
-        ptr_to_bytes(ctrls + slot_id),
+        ptr_to_bytes((ctrls + slot_id) --[[@as ffi.cdata*]]),
         config_bytes,
         sem_factory_bc,
         go_sem:export(),
@@ -324,7 +328,7 @@ end
 ---@generic T
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
-function WorkerPool:acquire()
+function WorkerPool.acquire(self)
   if self._closed then
     return nil
   end
@@ -342,7 +346,7 @@ end
 ---@generic T
 ---@param self CsvView.WorkerPool<T>
 ---@param slot CsvView.WorkerSlot<T>
-function WorkerPool:submit(slot)
+function WorkerPool.submit(self, slot)
   if self._closed then
     return
   end
@@ -357,7 +361,7 @@ end
 ---@generic T
 ---@param self CsvView.WorkerPool<T>
 ---@return CsvView.WorkerSlot<T>?
-function WorkerPool:wait_any()
+function WorkerPool.wait_any(self)
   if self._closed or self._in_flight <= 0 then
     return nil
   end
@@ -387,7 +391,7 @@ end
 ---@generic T
 ---@param self CsvView.WorkerPool<T>
 ---@param slot CsvView.WorkerSlot<T>
-function WorkerPool:release(slot)
+function WorkerPool.release(self, slot)
   local free_ids = self._free_ids
   free_ids[#free_ids + 1] = slot.id
 end

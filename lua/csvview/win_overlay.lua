@@ -6,9 +6,13 @@ local state = {}
 local gutter_options = { "relativenumber", "signcolumn", "foldcolumn", "numberwidth" }
 local has_winborder = vim.fn.exists("+winborder") == 1
 
+---@alias CsvView.BorderStyle "none"|"single"|"double"|"rounded"|"solid"|"shadow"|"bold"
+
+--- Border style of floating windows: 'winborder' (Neovim 0.11+) holds a style name, or "" for none.
+---@return CsvView.BorderStyle
 function M.default_border()
   local border = has_winborder and vim.go.winborder
-  return border and border ~= "" and border or "none"
+  return (border and border ~= "" and border or "none") --[[@as CsvView.BorderStyle]]
 end
 
 --- Open an overlay or apply changes to its geometry and buffer.
@@ -89,8 +93,8 @@ local function format_to_stc_string(eval_result)
 
   local pieces = {}
   for i, hl in ipairs(highlights) do
-    local start_index = hl.start
-    local end_index = (i < #highlights) and highlights[i + 1].start or #text
+    local start_index = hl.start --[[@as integer]]
+    local end_index = ((i < #highlights) and highlights[i + 1].start or #text) --[[@as integer]]
     -- Extract the string corresponding to the current segment
     local segment = string.sub(text, start_index + 1, end_index)
 
@@ -142,7 +146,8 @@ end
 ---@param overlay_winid integer
 ---@param winid integer csvview attached window
 function M.setup_overlay_win_options(overlay_winid, winid)
-  local opts = { ---@type vim.api.keyset.option
+  ---@type vim.api.keyset.option
+  local opts = {
     win = overlay_winid,
     scope = "local",
   }

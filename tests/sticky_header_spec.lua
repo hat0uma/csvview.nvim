@@ -20,6 +20,12 @@ local function get_sticky_header_win()
   return nil
 end
 
+---@param case CsvView.Tests.StickyHeaderCase
+---@return integer
+local function header_lnum(case)
+  return assert(case.opts.view).header_lnum --[[@as integer]]
+end
+
 local function should_show_sticky_header()
   assert.are.not_nil(get_sticky_header_win(), "Sticky header window should be opened")
 end
@@ -78,13 +84,11 @@ describe("sticky_header", function()
       winopts = { { "sidescrolloff", 0 }, { "scrolloff", 0 } },
       opts = { view = { sticky_header = { enabled = true, separator = false }, header_lnum = 5 } },
       assert = function(case)
-        local winid = get_sticky_header_win()
-        assert.are.not_nil(winid)
-        assert(winid) -- suppress luals check
+        local winid = assert(get_sticky_header_win())
 
         local winview = vim.api.nvim_win_call(winid, vim.fn.winsaveview) ---@type vim.fn.winsaveview.ret
         assert.are.equal(case.winview.leftcol, winview.leftcol)
-        assert.are.equal(case.opts.view.header_lnum, winview.lnum)
+        assert.are.equal(header_lnum(case), winview.lnum)
       end,
     },
     {
@@ -95,18 +99,17 @@ describe("sticky_header", function()
       },
       opts = { view = { sticky_header = { enabled = true, separator = false }, header_lnum = 5 } },
       assert = function(case)
-        local winid = get_sticky_header_win()
-        assert.are.not_nil(winid)
+        local winid = assert(get_sticky_header_win())
 
         -- Evaluate the statusline
-        local statuscolumn = vim.wo[winid].statuscolumn
+        local statuscolumn = vim.wo[winid].statuscolumn ---@type string
         local e = vim.api.nvim_eval_statusline(statuscolumn, {
           winid = winid,
-          use_statuscol_lnum = case.opts.view.header_lnum,
+          use_statuscol_lnum = header_lnum(case),
           fillchar = " ",
         })
 
-        local expected = string.format("abc%ddef", case.opts.view.header_lnum)
+        local expected = string.format("abc%ddef", header_lnum(case))
         assert.are.equal(expected, e.str)
       end,
     },
@@ -123,19 +126,18 @@ describe("sticky_header", function()
       },
       opts = { view = { sticky_header = { enabled = true, separator = false }, header_lnum = 1 } },
       assert = function(case)
-        local winid = get_sticky_header_win()
-        assert.are.not_nil(winid)
+        local winid = assert(get_sticky_header_win())
 
         -- Evaluate the statusline
-        local statuscolumn = vim.wo[winid].statuscolumn
+        local statuscolumn = vim.wo[winid].statuscolumn ---@type string
         local e = vim.api.nvim_eval_statusline(statuscolumn, {
           winid = winid,
-          use_statuscol_lnum = case.opts.view.header_lnum,
+          use_statuscol_lnum = header_lnum(case),
           fillchar = " ",
         })
 
         -- relativenumber is calculated based on the current cursor position
-        local relnum = case.winview.lnum - case.opts.view.header_lnum
+        local relnum = assert(case.winview.lnum) - header_lnum(case)
         local expected = string.format("%" .. (vim.wo[winid].numberwidth - 1) .. "d ", relnum)
         assert.are.equal(expected, e.str)
       end,

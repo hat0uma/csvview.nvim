@@ -1,10 +1,15 @@
 local Cmdline = require("csvview.cmdline")
 local csvview = require("csvview")
 
+--- Options built from command arguments; create_empty_opts() always provides both sections.
+---@class CsvView.CmdlineOptions: CsvView.Options
+---@field parser CsvView.Options.Parser
+---@field view CsvView.Options.View
+
 local cmdline = Cmdline:new({
   {
     name = "delimiter",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       options.parser.delimiter = value
@@ -12,7 +17,7 @@ local cmdline = Cmdline:new({
   },
   {
     name = "quote_char",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       options.parser.quote_char = value
@@ -20,7 +25,7 @@ local cmdline = Cmdline:new({
   },
   {
     name = "comment",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       options.parser.comments = { value }
@@ -28,7 +33,7 @@ local cmdline = Cmdline:new({
   },
   {
     name = "comment_lines",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       options.parser.comment_lines = tonumber(value)
@@ -36,16 +41,17 @@ local cmdline = Cmdline:new({
   },
   {
     name = "display_mode",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
-      options.view.display_mode = value
+      -- Unknown modes are reported by config validation.
+      options.view.display_mode = value --[[@as CsvView.Options.View.DisplayMode]]
     end,
     candidates = { "highlight", "border" },
   },
   {
     name = "header_lnum",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       if value == "false" or value == "none" then
@@ -60,7 +66,7 @@ local cmdline = Cmdline:new({
   },
   {
     name = "sticky_columns",
-    ---@param options CsvView.Options
+    ---@param options CsvView.CmdlineOptions
     ---@param value string
     set = function(options, value)
       local count = tonumber(value) or 0
@@ -70,6 +76,7 @@ local cmdline = Cmdline:new({
   },
 })
 
+---@return CsvView.CmdlineOptions
 local function create_empty_opts()
   return {
     parser = {},

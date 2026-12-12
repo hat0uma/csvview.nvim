@@ -17,7 +17,7 @@ describe("semaphore", function()
   it("exposes at least one supported backend", function()
     assert.is_true(#backends >= 1)
     assert.is_not_nil(Semaphore.backend)
-    assert.is_true(Semaphore.has_backend(Semaphore.backend))
+    assert.is_true(Semaphore.has_backend(assert(Semaphore.backend)))
   end)
 
   for _, backend in ipairs(backends) do
@@ -86,7 +86,7 @@ describe("semaphore", function()
 
         shared[0] = -1
         go_sem:post()
-        uv.thread_join(th)
+        uv.thread_join(assert(th))
 
         go_sem:close()
         done_sem:close()

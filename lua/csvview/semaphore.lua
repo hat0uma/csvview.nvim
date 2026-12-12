@@ -291,9 +291,10 @@ local function init_posix_backend()
     IS_OSX and "int poll(struct pollfd *fds, unsigned int nfds, int timeout);"
       or "int poll(struct pollfd *fds, unsigned long nfds, int timeout);"
   )
-  return pcall(function()
+  local ok = pcall(function()
     return C.pipe, C.read, C.write, C.close, C.poll, ffi.sizeof("struct pollfd")
   end)
+  return ok
 end
 
 --- Upvalue-free worker factory for the POSIX `pipe` fallback.
@@ -437,7 +438,11 @@ end
 -- Backend registry & public module API
 --------------------------------------------------------------------------------
 
----@type table<CsvView.Semaphore.Backend, { new: fun(count: integer): CsvView.Semaphore?, worker_factory: fun(worker_ffi: table): fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle }>
+---@class CsvView.Semaphore.BackendEntry
+---@field new fun(count: integer): CsvView.Semaphore?
+---@field worker_factory fun(worker_ffi: table): fun(handle: CsvView.Semaphore.Handle): CsvView.Semaphore.WorkerHandle
+
+---@type table<CsvView.Semaphore.Backend, CsvView.Semaphore.BackendEntry>
 local BACKENDS = {
   uv = { new = UvSemaphore.new, worker_factory = uv_worker_factory },
   win32 = { new = Win32Semaphore.new, worker_factory = win32_worker_factory },
@@ -476,7 +481,11 @@ end
 ---@param backend? CsvView.Semaphore.Backend Defaults to `M.backend`
 ---@return string?
 function M.worker_factory_bc(backend)
-  local entry = BACKENDS[backend or M.backend]
+  local name = backend or M.backend
+  if not name then
+    return nil
+  end
+  local entry = BACKENDS[name]
   return entry and string.dump(entry.worker_factory) or nil
 end
 

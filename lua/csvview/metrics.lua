@@ -10,12 +10,57 @@ local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
 local BULK_BATCH_LINES = Store.CAP
 local PARALLEL_SLICE_LINES = Store.CAP * 256
 
----@class CsvView.Metrics
+--- Inclusive line interval.
+---@class CsvView.Metrics.Range
+---@field s integer
+---@field e integer
+---@field orig_s? integer Where `s` started before the scan advanced it
+
+---@class CsvView.Metrics.UpdateFlags
+---@field widths_changed boolean
+---@field changed CsvView.Metrics.Range[]
+
+---@alias CsvView.Metrics.Callback fun(err: string?, flags: CsvView.Metrics.UpdateFlags)
+
+---@class CsvView.Metrics: CsvView.Scheduler.Task
+---@field _bufnr integer
+---@field _opts CsvView.InternalOptions
+---@field _parser CsvView.Parser Cleared by dispose(); every entry point returns early after that.
+---@field _store CsvView.Store
+---@field _queue CsvView.Metrics.Range[] Dirty intervals still to scan, sorted
+---@field _changed CsvView.Metrics.Range[] Intervals committed since the last finish()
+---@field _callbacks CsvView.Metrics.Callback[]
+---@field _col_max table<integer, integer>
+---@field _ncols integer
+---@field _layout_version integer
+---@field _parallel_slice_lines integer
+---@field _job? CsvView.Scheduler.Job
+---@field _disposed? boolean
+---@field _bulk? boolean
+---@field _skip_parallel? boolean
+---@field _started_at? number
+---@field _notified_slow? boolean
+---@field _deleted_through? integer
+---@field _open_quote_candidate? integer[]
+---@field _retained_widths? table<integer, integer>
+---@field _retained_before? table<integer, integer>
+---@field _before_max? table<integer, integer>
+---@field _before_ncols? integer
+---@field _seg_gen integer
+---@field _seg_lnum? integer
+---@field _seg_cache_gen integer
+---@field _seg_width_gen integer
+---@field _seg_buf ffi.cdata*
+---@field _seg_nf integer
 local Metrics = {
   _parallel_slice_lines = PARALLEL_SLICE_LINES,
 }
 Metrics.__index = Metrics
 
+---@param bufnr integer
+---@param opts CsvView.InternalOptions
+---@param parser CsvView.Parser
+---@return CsvView.Metrics
 function Metrics:new(bufnr, opts, parser)
   local store = Store:new(parser._delim_len)
   local obj = setmetatable({
@@ -33,7 +78,7 @@ function Metrics:new(bufnr, opts, parser)
     _seg_lnum = nil,
     _seg_cache_gen = -1,
     _seg_width_gen = -1,
-    _seg_buf = nil,
+    _seg_buf = parser._segs,
     _seg_nf = 0,
   }, self)
   return obj
@@ -92,6 +137,7 @@ function Metrics:_wake()
   self._job:wake()
 end
 
+---@param on_end? CsvView.Metrics.Callback
 function Metrics:compute_buffer(on_end)
   if self._disposed then
     return
@@ -119,6 +165,9 @@ end
 
 -- Within an already dirty interval record offsets may still describe the
 -- pre-splice buffer. Its boundaries cover that whole affected record.
+---@param lnum integer
+---@return integer first
+---@return integer last
 function Metrics:_record_range_before_edit(lnum)
   for _, interval in ipairs(self._queue) do
     if lnum < interval.s then
@@ -136,6 +185,11 @@ local function is_boundary(store, lnum)
   return not kind or (kind ~= ML_CONT and band(flags, PLACEHOLDER) == 0)
 end
 
+--- Arguments follow nvim_buf_attach's on_lines: 0-based `first`, exclusive `prev_last` and `last`.
+---@param first integer
+---@param prev_last integer
+---@param last integer
+---@param on_end? CsvView.Metrics.Callback
 function Metrics:update(first, prev_last, last, on_end)
   if self._disposed then
     return
@@ -220,6 +274,10 @@ function Metrics:update(first, prev_last, last, on_end)
   self:_wake()
 end
 
+---@param first integer
+---@param last integer
+---@param terminated boolean
+---@param bptr ffi.cdata*?
 function Metrics:_check_open_quote_eof(first, last, terminated, bptr)
   local deleted_through = self._deleted_through
   if not deleted_through or terminated or last <= deleted_through or last ~= self._store.nlines then
@@ -237,6 +295,9 @@ end
 
 -- Neovim measures tabs and wide characters using the current window. Match the
 -- attached view even during initial parsing, before attach sets 'nowrap'.
+---@generic T
+---@param fn fun(): T
+---@return T
 local function measure_nowrap(fn)
   if not vim.wo.wrap then
     return fn()
@@ -250,6 +311,9 @@ local function measure_nowrap(fn)
   return result
 end
 
+---@generic T
+---@param fn fun(): T
+---@return T
 function Metrics:with_context(fn)
   local bufnr = self._parser.reader.bufnr
   if bufnr and bufnr ~= vim.api.nvim_get_current_buf() then
@@ -260,6 +324,9 @@ function Metrics:with_context(fn)
   return measure_nowrap(fn)
 end
 
+---@param units integer
+---@param budget_ns? number
+---@return boolean done
 function Metrics:step(units, budget_ns)
   width_mod.sync_options()
 
@@ -394,6 +461,7 @@ function Metrics:_recompute_globals()
     local bnc = block.bnc
     if bnc > 0 then
       local bmax = block.bmax
+      ---@cast bmax -nil `bnc > 0` means the block has allocated its maxima
       for c = 1, bnc do
         local w = bmax[c - 1]
         if w > new_max[c] then
@@ -441,6 +509,7 @@ function Metrics:_recompute_globals()
   return widths_changed or not vim.deep_equal(self._retained_before, self._retained_widths)
 end
 
+---@param err? string
 function Metrics:finish(err)
   self._parser.reader:invalidate()
   self._seg_gen = self._seg_gen + 1
@@ -511,6 +580,7 @@ function Metrics:dispose()
   end
   self._disposed = true
   self:clear()
+  ---@diagnostic disable-next-line: assign-type-mismatch
   self._parser, self._job = nil, nil
 end
 
@@ -532,14 +602,17 @@ function Metrics:_segments(lnum, kind, bptr)
   if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
     return self._seg_buf, self._seg_nf
   end
-  local segs, nf
+  local segs ---@type ffi.cdata*
+  local nf ---@type integer
   if kind == nil then
     kind = self._store:line(lnum)
     if not kind then
       return self._parser._segs, 0
     end
-    self:with_context(function()
-      segs, nf = self._parser:parse_line_segments(lnum, kind, self._parser.reader:buf_ptr())
+    segs = self:with_context(function()
+      local line_segs, count = self._parser:parse_line_segments(lnum, kind, self._parser.reader:buf_ptr())
+      nf = count
+      return line_segs
     end)
   else
     segs, nf = self._parser:parse_line_segments(lnum, kind, bptr)
@@ -552,11 +625,19 @@ function Metrics:_segments(lnum, kind, bptr)
   return segs, nf
 end
 
+---@param lnum integer
+---@return integer? kind nil when `lnum` is out of range
+---@return integer nf
+---@return integer skipped
+---@return boolean terminated
+---@return integer aux
 function Metrics:line_info(lnum)
   local kind, nf, skipped, aux, flags = self._store:line(lnum)
   if kind then
     return kind, nf, skipped, band(flags, TERMINATED) ~= 0, aux
   end
+  ---@diagnostic disable-next-line: missing-return-value
+  return nil
 end
 
 function Metrics:column_width(col)

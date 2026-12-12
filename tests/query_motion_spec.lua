@@ -6,7 +6,8 @@ local util = require("csvview.util")
 local views = require("csvview.view")
 
 describe("coordinate queries and motions", function()
-  local buf, metrics
+  local buf ---@type integer
+  local metrics ---@type CsvView.Metrics
 
   local function parse(lines)
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -42,7 +43,7 @@ describe("coordinate queries and motions", function()
   it("resolves physical segments to complete logical fields", function()
     assert.same({ 2, 5 }, { query.record_range(metrics, 3) })
     assert.same({ 1, 1 }, { query.record_range(metrics, 1) })
-    assert.is_nil(query.record_range(metrics, 9))
+    assert.is_nil((query.record_range(metrics, 9)))
     assert.equals(4, query.record_field_count(metrics, 3))
     assert.equals(0, query.record_field_count(metrics, 1))
     assert.equals(2, query.row_idx(metrics, 5))

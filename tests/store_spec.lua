@@ -1,5 +1,12 @@
 local Store = require("csvview.store")
 
+--- `bmax` is allocated by `Store.ensure_bmax()`, which every caller below has run.
+---@param block CsvView.Store.Block
+---@return ffi.cdata*
+local function bmax(block)
+  return assert(block.bmax)
+end
+
 describe("compact line store", function()
   it("can be reloaded without redefining a named FFI type", function()
     local module_name = "csvview.store"
@@ -35,7 +42,7 @@ describe("compact line store", function()
     assert.equals(cap + 1, nf_next_blk)
     -- Shifted holder line must still track staleness when overwritten
     local blk_h, slot_h = store:locate(split + 3)
-    assert.is_true(Store.holder_get(blk_h, slot_h))
+    assert.is_true(Store.holder_get(assert(blk_h), slot_h))
 
     store:remove(split, 2)
     assert.equals(3, #store.blocks)
@@ -67,7 +74,7 @@ describe("compact line store", function()
     Store.ensure_bmax(b1, 5)
     Store.ensure_bmax(b2, 5)
     b1.bnc, b2.bnc = 5, 5
-    b1.bmax[0], b2.bmax[0] = 10, 25
+    bmax(b1)[0], bmax(b2)[0] = 10, 25
     Store.holder_set(b1, 0)
     Store.holder_set(b2, 0)
 
@@ -89,7 +96,7 @@ describe("compact line store", function()
     -- Removing non-holder lines coalesces adjacent blocks and merges exact bmax
     store:remove(1, 20)
     assert.equals(1, #store.blocks)
-    assert.equals(25, store.blocks[1].bmax[0])
+    assert.equals(25, bmax(store.blocks[1])[0])
   end)
 
   it("commits uniform blocks, non-uniform row blocks, folds widths, and resets blocks cleanly", function()
@@ -105,22 +112,22 @@ describe("compact line store", function()
     store:commit_uniform_block(1, 2, col_max, 2, holders)
     assert.is_nil(store.blocks[1].lines)
     assert.equals(2, store.blocks[1].uniform_nf)
-    assert.equals(5, store.blocks[1].bmax[0])
-    assert.equals(8, store.blocks[1].bmax[1])
+    assert.equals(5, bmax(store.blocks[1])[0])
+    assert.equals(8, bmax(store.blocks[1])[1])
     assert.is_true(Store.holder_get(store.blocks[1], 0))
 
     -- 2. Fold widths raises bmax and marks slot as holder
     local widths = ffi.new("int32_t[2]", 12, 3)
     store:fold_block_widths(1, 10, 0, widths, 0, 2)
-    assert.equals(12, store.blocks[1].bmax[0])
-    assert.equals(8, store.blocks[1].bmax[1])
+    assert.equals(12, bmax(store.blocks[1])[0])
+    assert.equals(8, bmax(store.blocks[1])[1])
     assert.is_true(Store.holder_get(store.blocks[1], 10))
 
     -- Re-committing with fewer columns clears previously populated trailing bmax entries to -1
     local narrow_max = ffi.new("int32_t[1]", 4)
     store:commit_uniform_block(1, 1, narrow_max, 1, holders)
-    assert.equals(4, store.blocks[1].bmax[0])
-    assert.equals(-1, store.blocks[1].bmax[1])
+    assert.equals(4, bmax(store.blocks[1])[0])
+    assert.equals(-1, bmax(store.blocks[1])[1])
 
     -- 3. Non-uniform block rows commit (prefix placeholder + comment + continuation + suffix placeholder)
     local nf_arr = ffi.new("uint32_t[4]", 0, 0, 2, 0)
@@ -152,9 +159,11 @@ describe("row mapper", function()
   it("maps single-line rows without consulting blocks or prefixes", function()
     local store = Store:new(1)
     store:insert_placeholders(1, Store.CAP * 2)
+    ---@diagnostic disable-next-line: duplicate-set-field
     store.locate = function()
       error("the identity path should not locate a block")
     end
+    ---@diagnostic disable-next-line: duplicate-set-field
     store.prefixes = store.locate
     for _, i in ipairs({ 1, Store.CAP, Store.CAP + 1, store.nlines }) do
       assert.equals(i, store:physical_to_logical(i))

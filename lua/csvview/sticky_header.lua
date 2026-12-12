@@ -20,7 +20,7 @@ end
 
 --- Get the border characters for the sticky header window.
 ---@param opts CsvView.InternalOptions
----@return string|(string| { [1]:string, [2]:string })[]
+---@return CsvView.BorderStyle|(string|{ [1]: string, [2]: string })[]
 local function get_sticky_header_border(opts)
   if not opts.view.sticky_header.separator then
     return win_overlay.default_border()
@@ -40,7 +40,8 @@ local function show_sticky_header(winid, view)
   --  - When smoothscroll is enabled, the header line, which should be fixed, appears to scroll.
   --  - Cannot overlay statuscolumn (line number, etc.).
   local win_width = vim.api.nvim_win_get_width(winid)
-  local win_opts = { ---@type vim.api.keyset.win_config
+  ---@type vim.api.keyset.win_config
+  local win_opts = {
     win = winid,
     relative = "win",
     width = win_width,
@@ -113,7 +114,8 @@ function M.redraw()
     local view = win_overlay.get_opened_csvview(winid)
     if view and should_show_sticky_header(winid, view) then
       show_sticky_header(winid, view)
-      sync_horizontal_scroll(winid, M._sticky_header_wins[winid], view.header_lnum)
+      -- should_show_sticky_header() requires a header line.
+      sync_horizontal_scroll(winid, M._sticky_header_wins[winid], view.header_lnum --[[@as integer]])
     else
       M.close_header_win_for(winid)
     end
