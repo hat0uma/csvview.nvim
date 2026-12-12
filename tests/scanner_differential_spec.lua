@@ -7,10 +7,11 @@ local parallel = require("csvview.parser.parallel")
 local snapshot_metrics = require("tests.metrics_snapshot")
 
 describe("differential parser verification", function()
-  local buf, saved_ambiwidth, saved_fillchars, saved_listchars
+  local buf, saved_ambiwidth, saved_fillchars, saved_listchars, saved_wrap
 
   before_each(function()
     config.setup()
+    saved_wrap = vim.wo.wrap
     saved_ambiwidth = vim.o.ambiwidth
     saved_fillchars = vim.o.fillchars
     saved_listchars = vim.o.listchars
@@ -18,6 +19,7 @@ describe("differential parser verification", function()
   end)
 
   after_each(function()
+    vim.wo.wrap = saved_wrap
     vim.o.ambiwidth = saved_ambiwidth
     vim.o.fillchars = saved_fillchars
     vim.o.listchars = saved_listchars
@@ -86,6 +88,7 @@ describe("differential parser verification", function()
       assert.same(expected, snapshot_metrics(m_pub), label .. " (parallel public API)")
       m_pub:dispose()
     end
+    return expected
   end
 
   it("rereads public API chunks after a splice across the cache boundary", function()
@@ -241,10 +244,11 @@ describe("differential parser verification", function()
     }, "5000-line wide + scattered multiline")
   end)
 
-  it("matches in-memory input on seeded random fuzz inputs", function()
+  local function generate_fuzz_lines(seed, nlines, max_cols)
     local tokens = {
       "abc",
       "123",
+      "12345",
       "-4.5e+2",
       "",
       '"a,b"',
@@ -255,29 +259,56 @@ describe("differential parser verification", function()
       "a\tb",
       "e\204\129",
       "DEL\127",
+      "ctrl\001\007",
+      "😀",
+      "👨‍👩‍👧‍👦",
       "#cmt",
     }
-    local seed = 918273
     local function rand(n)
       seed = (seed * 48271) % 2147483647
       return (seed % n) + 1
     end
     local lines = {}
-    for i = 1, 200 do
-      local cols = rand(6) - 1
-      if cols == 0 then
-        lines[i] = ""
-      else
-        local row = {}
-        for c = 1, cols do
-          row[c] = tokens[rand(#tokens)]
+    for i = 1, nlines do
+      local row = {}
+      for c = 1, rand(max_cols + 1) - 1 do
+        row[c] = tokens[rand(#tokens)]
+      end
+      lines[i] = table.concat(row, ",")
+    end
+    return lines
+  end
+
+  local function verify_fuzz(seed, nlines, max_cols, lookahead)
+    vim.wo.wrap = false
+    local lines = generate_fuzz_lines(seed, nlines, max_cols)
+    local label = ("fuzz seed=%d lines=%d"):format(seed, nlines)
+    local snapshot = verify_all_engines(lines, {
+      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, comment_lines = 2, max_lookahead = lookahead },
+    }, label)
+
+    -- Reuse only the field boundaries. Measure the original bytes independently
+    -- so a width bug shared by all parser paths cannot pass the comparison.
+    local columns = {}
+    for lnum, row in ipairs(snapshot.rows) do
+      for i, field in ipairs(row.fields) do
+        local start, stop, actual = unpack(field, 1, 3)
+        local text = lines[lnum]:sub(start + 1, stop)
+        local expected = vim.fn.strdisplaywidth(text, start)
+        local col = row.skipped + i
+        if actual ~= expected then
+          error(
+            ("%s line=%d column=%d field=%q expected=%d actual=%d"):format(label, lnum, col, text, expected, actual)
+          )
         end
-        lines[i] = table.concat(row, ",")
+        columns[col] = math.max(columns[col] or 0, expected)
       end
     end
-    verify_all_engines(lines, {
-      parser = { delimiter = ",", quote_char = '"', comments = { "#" }, comment_lines = 2, max_lookahead = 4 },
-    }, "seeded 200-line fuzz")
+    assert.same(columns, snapshot.columns, label)
+  end
+
+  it("matches Neovim display widths on seeded random fuzz inputs", function()
+    verify_fuzz(918273, 200, 5, 4)
   end)
 
   it("handles mid-file inserts, splits, deletes, and coalescing across > 1024-line lazy blocks", function()
@@ -469,44 +500,9 @@ describe("differential parser verification", function()
     assert(ok, err)
   end)
 
-  it("matches in-memory input on multi-block seeded random fuzz inputs across multiple seeds", function()
-    local tokens = {
-      "abc",
-      "12345",
-      "-4.5e+2",
-      "",
-      '"a,b"',
-      '"x""y"',
-      '"open',
-      'close"',
-      "日本語",
-      "a\tb",
-      "e\204\129",
-      "DEL\127",
-      "#cmt",
-    }
-    for _, init_seed in ipairs({ 104729, 551783, 991231 }) do
-      local seed = init_seed
-      local function rand(n)
-        seed = (seed * 48271) % 2147483647
-        return (seed % n) + 1
-      end
-      local lines = {}
-      for i = 1, 3500 do
-        local cols = rand(7) - 1
-        if cols == 0 then
-          lines[i] = ""
-        else
-          local row = {}
-          for c = 1, cols do
-            row[c] = tokens[rand(#tokens)]
-          end
-          lines[i] = table.concat(row, ",")
-        end
-      end
-      verify_all_engines(lines, {
-        parser = { delimiter = ",", quote_char = '"', comments = { "#" }, comment_lines = 2, max_lookahead = 12 },
-      }, "multi-block 3500-line fuzz seed=" .. init_seed)
+  it("matches Neovim display widths on multi-block fuzz inputs across multiple seeds", function()
+    for _, seed in ipairs({ 104729, 551783, 991231 }) do
+      verify_fuzz(seed, 3500, 6, 12)
     end
   end)
 
