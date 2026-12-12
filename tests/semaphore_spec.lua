@@ -60,6 +60,8 @@ describe("semaphore", function()
         local hi = tonumber(addr / two32)
 
         local th = uv.new_thread(function(a_lo, a_hi, sem_bc, go_h, done_h)
+          -- Runs in a new Lua state, which has no access to the outer `ffi`.
+          ---@diagnostic disable-next-line: duplicate-require
           local f = require("ffi")
           local t32 = f.new("uint64_t", 4294967296)
           local ptr = f.cast("int32_t *", f.cast("uintptr_t", f.new("uint64_t", a_hi) * t32 + f.new("uint64_t", a_lo)))

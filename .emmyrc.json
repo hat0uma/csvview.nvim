@@ -16,7 +16,8 @@
   },
   "diagnostics": {
     "disable": [
-      "unnecessary-if"
+      "unnecessary-if",
+      "preferred-local-alias"
     ]
   }
 }

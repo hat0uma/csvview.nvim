@@ -45,6 +45,34 @@ jobs:
       - name: Run Selene
         run: selene --color always ./lua ./tests ./plugin
 
+  typecheck:
+    name: Type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup neovim
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: nightly
+      - name: Install EmmyLua checker
+        run: |
+          mkdir -p "$RUNNER_TEMP/emmylua"
+          curl --fail --location --silent --show-error \
+            https://github.com/EmmyLuaLs/emmylua-analyzer-rust/releases/download/0.25.1/emmylua_check-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/emmylua_check.tar.gz"
+          echo "6ce2e19d0a82ed901c2c67a18567b340447682f843c7a0a82098e50e8d2f107e  $RUNNER_TEMP/emmylua_check.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/emmylua_check.tar.gz" -C "$RUNNER_TEMP/emmylua"
+          bin="$(find "$RUNNER_TEMP/emmylua" -type f -name emmylua_check | head -n 1)"
+          chmod +x "$bin"
+          dirname "$bin" >> "$GITHUB_PATH"
+      - name: Run EmmyLua checker
+        run: |
+          # .emmyrc.json loads Neovim's runtime type definitions from $VIMRUNTIME.
+          VIMRUNTIME="$(nvim --clean --headless --cmd 'lua io.stdout:write(vim.env.VIMRUNTIME)' --cmd 'qa!')"
+          export VIMRUNTIME
+          emmylua_check . --output-format github --warnings-as-errors
+
   tests:
     name: Run tests
     runs-on: ubuntu-latest
