@@ -630,4 +630,41 @@ describe("differential scanner verification", function()
 
     csvview.disable(buf)
   end)
+
+  it("yields early on tight budget_ns during parallel scan and still matches reference parser", function()
+    if not parallel_scan.available then
+      return
+    end
+    local lines = { "c1,c2,c3" }
+    for i = 2, 5000 do
+      lines[i] = string.format("row_%d,日本語_%d,%d", i, i, i * 2)
+    end
+    -- Include a cross-block multiline seam so early-budget yielding exercises boundary handoff too.
+    lines[1024] = 'a,"open_at_block1_end'
+    lines[1025] = 'close_in_block2",99'
+
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local opts = config.get({ parser = { delimiter = ",", quote_char = '"', max_lookahead = 10 } })
+    local parser = Parser:new(buf, opts, '"', ",")
+    local metrics = Metrics:new(buf, opts, parser)
+    metrics._store:reset(#lines)
+    metrics._queue = { { s = 1, e = #lines } }
+    metrics._bulk = true
+
+    -- Step repeatedly with a 1 ns budget: first step must yield before scanning all 5000 lines.
+    local first_done = metrics:step(50, 1)
+    assert.is_false(first_done)
+    assert.is_true(metrics._queue[1].s > 1 and metrics._queue[1].s <= #lines)
+
+    local steps = 1
+    while not metrics:step(50, 1) do
+      steps = steps + 1
+      assert.is_true(steps < 200, "parallel budgeted scan did not make progress")
+    end
+    metrics:finish()
+
+    local expected = reference_parse(lines, opts, '"', ",")
+    assert.same(expected, snapshot_metrics(metrics))
+    metrics:dispose()
+  end)
 end)

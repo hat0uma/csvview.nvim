@@ -170,6 +170,10 @@ local function pack_comment_prefixes(prefixes)
   end
   local total_bytes = 0
   for idx = 1, num_comments do
+    if #prefixes[idx] > 0xFFFF then
+      -- Length field in the packed buffer is uint16_t; fall back to exact sequential Scanner.
+      return nil, -1
+    end
     total_bytes = total_bytes + 2 + #prefixes[idx]
   end
   local raw = C.malloc(total_bytes)
@@ -405,9 +409,10 @@ end
 ---@param nrows integer
 ---@param total_lines integer
 ---@param workers integer?
+---@param budget_ns number? Optional time budget in nanoseconds; stops submitting new blocks once exceeded
 ---@return integer? scanned_lines
 ---@return boolean? mostly_missed
-function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, workers)
+function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, workers, budget_ns)
   if not M.available or nrows <= 0 or not store:is_uniform() then
     return nil
   end
@@ -435,6 +440,9 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   end
   local comment_buf_addr = comment_buf ~= nil and ptr_to_u64(comment_buf) or ffi.new("uint64_t", 0)
 
+  local has_budget = budget_ns ~= nil and budget_ns > 0 and budget_ns < math.huge
+  local start_ns = has_budget and uv.hrtime() or 0
+
   if start_lnum == 1 then
     prewarm_slice_widths(cfg, buf_ptr, 1, nrows)
     cfg.expected_ncols = infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
@@ -450,10 +458,15 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   local next_block_idx = 0
   local failed = false
 
+  ---@return boolean
+  local function budget_exceeded()
+    return has_budget and next_block_idx > 0 and (uv.hrtime() - start_ns) >= budget_ns
+  end
+
   ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
   ---@return boolean submitted
   local function submit_next_block(slot)
-    while next_block_idx < num_blocks do
+    while next_block_idx < num_blocks and not budget_exceeded() do
       local block_idx = next_block_idx
       next_block_idx = next_block_idx + 1
       if
@@ -479,7 +492,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   end
 
   local loop_ok, loop_err = pcall(function()
-    while next_block_idx < num_blocks do
+    while next_block_idx < num_blocks and not budget_exceeded() do
       local slot = active_pool:acquire()
       if not slot then
         break
@@ -501,13 +514,15 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     end
   end)
 
+  local dispatched_blocks = next_block_idx
+
   if not loop_ok or failed then
     -- Join all running workers before freeing shared `comment_buf` to prevent use-after-free.
     shutdown_pool()
     if comment_buf ~= nil then
       C.free(comment_buf)
     end
-    for block_idx = 0, num_blocks - 1 do
+    for block_idx = 0, dispatched_blocks - 1 do
       store:reset_block(first_block_idx + block_idx)
     end
     if not loop_ok then
@@ -521,14 +536,15 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
     C.free(comment_buf)
   end
 
+  local dispatched_rows = math.min(nrows, dispatched_blocks * CAP)
   return ScanReconciler.reconcile(
     scanner,
     store,
     buf_ptr,
     first_block_idx,
     start_lnum,
-    nrows,
-    num_blocks,
+    dispatched_rows,
+    dispatched_blocks,
     total_lines,
     state
   )

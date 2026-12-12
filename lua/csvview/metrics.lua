@@ -12,7 +12,7 @@ local band = bit.band
 local SINGLE, ML_CONT = Store.SINGLE, Store.ML_CONT
 local PLACEHOLDER, TERMINATED = Store.PLACEHOLDER, Store.TERMINATED
 local BULK_BATCH_LINES = Store.CAP
-local PARALLEL_SLICE_LINES = Store.CAP * 64
+local PARALLEL_SLICE_LINES = Store.CAP * 256
 
 local function find_max_row(metrics, col, width)
   local store = metrics._store
@@ -302,8 +302,16 @@ function Metrics:step(units, budget_ns)
             slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
           end
           if slice_rows > 0 then
-            local scanned, mostly_repaired =
-              parallel_scan.scan_range(scanner, store, bptr, q.s, slice_rows, total_lines, self._opts.parser.workers)
+            local scanned, mostly_repaired = parallel_scan.scan_range(
+              scanner,
+              store,
+              bptr,
+              q.s,
+              slice_rows,
+              total_lines,
+              self._opts.parser.workers,
+              budget_ns
+            )
             if mostly_repaired then
               self._skip_parallel = true
             end

@@ -75,7 +75,7 @@ function Job:flush()
       local generation = self._generation
       local ok, err = xpcall(function()
         while self._active and generation == self._generation do
-          if self._task:step(self._granularity, self._budget_ns) then
+          if self._task:step(self._granularity, math.huge) then
             return
           end
         end
