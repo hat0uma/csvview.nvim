@@ -16,6 +16,7 @@
 --   PERFCHECK_WIN_LINES   screen lines                        (default: 50)
 --   PERFCHECK_WIN_COLS    screen columns                      (default: 200)
 --   PERFCHECK_CHUNKSIZE   parser.async_chunksize              (default: plugin default)
+--   PERFCHECK_WORKERS     parser.workers; 0 parses on the main thread only (default: plugin default)
 --   PERFCHECK_TIMEOUT     timeout per iteration in ms         (default: 60000)
 --   PERFCHECK_JSON        write results as JSON to this path  (optional)
 --   PERFCHECK_FILE        benchmark this file instead of generated data;
@@ -30,9 +31,16 @@
 --   Metrics:
 --     parse   : enable() -> metrics computation finished (async chunked parsing)
 --     attach  : metrics finished -> CsvViewAttach (view attach + first render of the visible window)
---     total   : enable() -> CsvViewAttach (wall clock), and the CPU time of the same span
+--     total   : enable() -> CsvViewAttach (wall clock)
+--     cpu     : process CPU time (user + system, all threads including parser workers) over the same span.
+--               It can exceed `total` when workers run in parallel. Windows reports it in ~16 ms steps.
 --     scroll  : one `redraw` after jumping to an unrendered position of the file
---   Memory runs (GC stopped while enabling, so numbers are deterministic):
+--     rss     : growth of the process resident set size from just before enable() to after attach
+--               and a full GC. Unlike the Lua heap numbers below, it includes worker threads and C
+--               allocations. The allocator may keep freed pages, so it is closer to peak use.
+--               Use the cold value: worker threads are created once per process, so warm runs
+--               after the first one no longer include them.
+--   Memory runs (GC stopped while enabling, so numbers are deterministic; main Lua heap only):
 --     alloc    : Lua heap allocated during enable() -> CsvViewAttach
 --     resident : Lua heap still referenced while attached (after full GC)
 --     leak     : Lua heap left after disable() and buffer deletion (after full GC)
@@ -84,9 +92,24 @@ local cfg = {
   opts = {
     parser = {
       async_chunksize = get_env_num("PERFCHECK_CHUNKSIZE", nil),
+      workers = get_env_num("PERFCHECK_WORKERS", nil),
     },
   },
 }
+
+---Process CPU time (user + system) of all threads, in ms.
+---`os.clock()` is not used: on Windows it returns wall-clock time, and it never covers other threads.
+---@return number
+local function process_cpu_ms()
+  local usage = assert(uv.getrusage())
+  return (usage.utime.sec + usage.stime.sec) * 1000 + (usage.utime.usec + usage.stime.usec) / 1000
+end
+
+---Process resident set size, in KB.
+---@return number
+local function process_rss_kb()
+  return assert(uv.resident_set_memory()) / 1024
+end
 
 --- log
 ---@param fmt string
@@ -259,7 +282,7 @@ vim.api.nvim_create_autocmd("User", {
   callback = function(args)
     if args.data == probe.buf then
       probe.attached = uv.hrtime()
-      probe.attached_cpu = os.clock()
+      probe.attached_cpu = process_cpu_ms()
     end
   end,
 })
@@ -345,6 +368,7 @@ end
 ---@field parse_ms number
 ---@field attach_ms number
 ---@field scroll_ms number median of scroll redraws in this run
+---@field rss_kb number process RSS growth over enable() -> attach, after a full GC
 
 ---@param lines string[]
 ---@return PerfCheck.TimingSample? sample
@@ -355,7 +379,8 @@ local function run_timing(lines)
 
   local ok, res = pcall(function()
     full_gc()
-    local start_cpu = os.clock()
+    local start_rss = process_rss_kb()
+    local start_cpu = process_cpu_ms()
     local start_time = uv.hrtime()
 
     local err = enable_and_wait(buf)
@@ -367,12 +392,15 @@ local function run_timing(lines)
     -- enable_and_wait() returned without an error, so both callbacks have fired.
     local attached, attached_cpu, parse_done =
       assert(probe.attached), assert(probe.attached_cpu), assert(probe.parse_done)
+    full_gc()
+    local rss_growth = process_rss_kb() - start_rss
     return {
       total_ms = (attached - start_time) / 1e6,
-      cpu_ms = (attached_cpu - start_cpu) * 1000,
+      cpu_ms = attached_cpu - start_cpu,
       parse_ms = (parse_done - start_time) / 1e6,
       attach_ms = (attached - parse_done) / 1e6,
       scroll_ms = scroll.median,
+      rss_kb = rss_growth,
     }
   end)
   teardown_buffer(buf)
@@ -489,13 +517,14 @@ end
 ---@param s PerfCheck.TimingSample
 local function log_timing(label, s)
   log(
-    "[%s] total %.2f ms (cpu %.2f) | parse %.2f | attach %.2f | scroll %.3f ms",
+    "[%s] total %.2f ms (cpu %.2f) | parse %.2f | attach %.2f | scroll %.3f ms | rss %+.0f KB",
     label,
     s.total_ms,
     s.cpu_ms,
     s.parse_ms,
     s.attach_ms,
-    s.scroll_ms
+    s.scroll_ms,
+    s.rss_kb
   )
 end
 
@@ -583,6 +612,7 @@ local function run_perfcheck()
     parse_ms = stats_of(colds, "parse_ms"),
     attach_ms = stats_of(colds, "attach_ms"),
     scroll_ms = stats_of(colds, "scroll_ms"),
+    rss_kb = stats_of(colds, "rss_kb"),
   }
   local result = {
     total_ms = stats_of(timings, "total_ms"),
@@ -590,6 +620,7 @@ local function run_perfcheck()
     parse_ms = stats_of(timings, "parse_ms"),
     attach_ms = stats_of(timings, "attach_ms"),
     scroll_ms = stats_of(timings, "scroll_ms"),
+    rss_kb = stats_of(timings, "rss_kb"),
     alloc_kb = stats_of(memories, "alloc_kb"),
     resident_kb = stats_of(memories, "resident_kb"),
     leak_kb = stats_of(memories, "leak_kb"),
@@ -639,6 +670,7 @@ local function run_perfcheck()
     row("  parse", r.parse_ms, "ms")
     row("  attach", r.attach_ms, "ms")
     row("scroll redraw", r.scroll_ms, "ms", "%10.3f")
+    row("rss growth", r.rss_kb, "KB", "%10.0f")
   end
   print(" [Memory]")
   row("alloc", result.alloc_kb, "KB", "%10.0f")
@@ -661,6 +693,7 @@ local function run_perfcheck()
         parse_ms = result.parse_ms,
         attach_ms = result.attach_ms,
         scroll_ms = result.scroll_ms,
+        rss_kb = result.rss_kb,
       },
       memory = { alloc_kb = result.alloc_kb, resident_kb = result.resident_kb, leak_kb = result.leak_kb },
       cold_samples = colds,
