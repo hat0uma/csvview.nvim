@@ -38,6 +38,11 @@ local pool = nil
 ---@type table<integer, CsvView.ParallelScan.SlotBuffers>
 local slot_bufs = {}
 
+local function disable_parallel(reason)
+  M.available = false
+  vim.notify("csvview: " .. reason .. ". Using sequential parsing for this session.", vim.log.levels.DEBUG)
+end
+
 local function shutdown_pool()
   if pool then
     pool:shutdown()
@@ -125,7 +130,7 @@ local function ensure_pool(nworkers)
     end,
   })
   if not p then
-    M.available = false
+    disable_parallel("worker pool initialization failed")
     return nil
   end
   pool = p
@@ -425,7 +430,7 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
     if not loop_ok then
       error(loop_err)
     end
-    M.available = false
+    disable_parallel("parallel scan failed")
     return nil
   end
 
