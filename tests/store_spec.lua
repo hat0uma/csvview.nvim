@@ -153,6 +153,39 @@ describe("compact line store", function()
     assert.equals(0, store.ncont)
     assert.equals(0, store.blocks[2].bnc)
   end)
+
+  it("compacts only blocks whose rows are all terminated single lines with one field count", function()
+    local store = Store:new(1)
+    store:insert_placeholders(1, Store.CAP + 4)
+    for lnum = 1, Store.CAP - 1 do
+      store:commit_structure(lnum, Store.SINGLE, 0, 0, true, 3)
+    end
+    -- The last row is still a placeholder.
+    assert.is_false(store:compact_block(1))
+    store:commit_structure(Store.CAP, Store.SINGLE, 0, 0, true, 3)
+    assert.is_true(store:compact_block(1))
+    assert.is_nil(store.blocks[1].lines)
+    assert.equals(3, store.blocks[1].uniform_nf)
+    assert.same({ Store.SINGLE, 3, 0, 0, Store.TERMINATED }, { store:line(Store.CAP) })
+    -- Already compact
+    assert.is_false(store:compact_block(1))
+
+    -- A different field count, a comment, an unterminated row or a multiline record keeps the array.
+    local rows = {
+      { Store.SINGLE, 0, 0, true, 2 },
+      { Store.COMMENT, 0, 0, false, 0 },
+      { Store.SINGLE, 0, 0, false, 3 },
+      { Store.ML_START, 1, 0, true, 3 },
+    }
+    for _, row in ipairs(rows) do
+      for lnum = Store.CAP + 1, Store.CAP + 4 do
+        store:commit_structure(lnum, Store.SINGLE, 0, 0, true, 3)
+      end
+      store:commit_structure(Store.CAP + 2, unpack(row))
+      assert.is_false(store:compact_block(2))
+      assert.is_not_nil(store.blocks[2].lines)
+    end
+  end)
 end)
 
 describe("row mapper", function()

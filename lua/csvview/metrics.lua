@@ -180,6 +180,30 @@ function Metrics:_record_range_before_edit(lnum)
   return self._store:record_range(lnum)
 end
 
+--- Compact the blocks that sequential scanning just finished. The last block counts as finished
+--- only when its final row was scanned or the queued range is complete; otherwise the next step
+--- continues in it and would fail the check again.
+---@param store CsvView.Store
+---@param first integer first scanned line
+---@param last integer last scanned line
+---@param range_done boolean the queued range has been fully scanned
+local function compact_scanned_blocks(store, first, last, range_done)
+  if last < first then
+    return
+  end
+  local _, _, first_index = store:locate(first)
+  local last_block, last_slot, last_index = store:locate(last)
+  if not first_index or not last_block then
+    return
+  end
+  if not range_done and last_slot < last_block.n - 1 then
+    last_index = last_index - 1
+  end
+  for index = first_index, last_index do
+    store:compact_block(index)
+  end
+end
+
 local function is_boundary(store, lnum)
   local kind, _, _, _, flags = store:line(lnum)
   return not kind or (kind ~= ML_CONT and band(flags, PLACEHOLDER) == 0)
@@ -406,6 +430,7 @@ function Metrics:step(units, budget_ns)
     while next_line <= chunk_end do
       next_line = parser:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
     end
+    compact_scanned_blocks(store, start, next_line - 1, next_line > q.e)
     q.s = next_line
     remaining = remaining - (next_line - start)
 

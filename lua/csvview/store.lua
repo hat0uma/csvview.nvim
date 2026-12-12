@@ -311,6 +311,30 @@ function Store:commit_uniform_block(block_idx, field_count, col_max_src, max_col
   block.lines = nil
 end
 
+--- Drop a block's per-line array when every row is a terminated single-line record with the
+--- same field count. This is the layout `commit_uniform_block` stores directly, so blocks
+--- committed one line at a time end up as small as blocks from the parallel scanner.
+---@param block_idx integer 1-based block index in `self.blocks`
+---@return boolean compacted
+function Store:compact_block(block_idx)
+  local block = self.blocks[block_idx]
+  local lines = block and block.lines
+  if not lines or block.n == 0 then
+    return false
+  end
+  local nf = lines[0].nf
+  for i = 0, block.n - 1 do
+    local line = lines[i]
+    -- Placeholders fail the flags check, so partly scanned blocks are kept as they are.
+    if line.kind ~= SINGLE or line.flags ~= TERMINATED or line.nf ~= nf or line.skipped ~= 0 or line.aux ~= 0 then
+      return false
+    end
+  end
+  block.uniform_nf = nf
+  block.lines = nil
+  return true
+end
+
 --- Commit a non-uniform block from parallel-scanned per-row metadata arrays.
 --- Rows in `[first_row, end_row)` are populated from the arrays; rows outside are marked `PLACEHOLDER`.
 ---@param block_idx integer 1-based block index in `self.blocks`

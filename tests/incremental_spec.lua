@@ -112,6 +112,35 @@ describe("incremental metrics", function()
     compare(view, "absorb the final record at the lookahead limit")
   end)
 
+  it("stores uniform blocks finished by the sequential scanner without per-line arrays", function()
+    local lines = {}
+    for i = 1, 3000 do
+      lines[i] = ("row%d,%d"):format(i, i)
+    end
+    lines[2000], lines[2001] = 'quoted,"multi', 'line",x'
+    local view = enable(lines)
+    compare(view, "initial parse")
+    local store = view.metrics._store
+    local function block_at(lnum)
+      return (assert(store:locate(lnum)))
+    end
+    -- Lines 1-2 are comments (`comment_lines = 2`) and lines 2000-2001 form one record.
+    assert.is_not_nil(block_at(1).lines)
+    assert.is_not_nil(block_at(2000).lines)
+    assert.is_nil(block_at(2500).lines)
+    assert.equals(2, block_at(2500).uniform_nf)
+
+    -- Re-parsing an edit inside a compact block compacts it again.
+    api.nvim_buf_set_lines(buf, 2499, 2500, false, { "edited,1" })
+    compare(view, "same field count")
+    assert.is_nil(block_at(2500).lines)
+
+    -- A row with another field count keeps the per-line array.
+    api.nvim_buf_set_lines(buf, 2599, 2600, false, { "a,b,c" })
+    compare(view, "different field count")
+    assert.is_not_nil(block_at(2600).lines)
+  end)
+
   local function one_step_per_slice()
     opts.parser.async_chunksize = 1
     ---@diagnostic disable-next-line: duplicate-set-field
