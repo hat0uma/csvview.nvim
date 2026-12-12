@@ -3,16 +3,15 @@
 ---   - Tier 1 (BMP codepoint cache `width_cache[0x10000]`): decodes 2/3-byte UTF-8 via `csvview.utf8`
 ---     and looks up codepoints lazily learned via `vim.api.nvim_strwidth`.
 ---     Values: `CACHE_EMPTY` = uncached, `CACHE_UNSAFE` = context-sensitive, else `cells + CACHE_WIDTH_BIAS`.
----   - Tier 2 (fallback): calls `vim.api.nvim_strwidth` (or `vim.fn.strdisplaywidth` when the field
----     contains `\t`) for tabs, control chars, non-BMP (emoji), invalid UTF-8, and combining/context-sensitive chars.
+---   - Tier 2: measures the whole field with `linetabsize_col` (or `strdisplaywidth` if unavailable)
+---     for tabs, controls, non-BMP characters, invalid UTF-8, and context-sensitive characters.
 ---
 --- Why Tier 1 (`width_cache[0x10000]`) cannot simply be replaced by Tier 0 + Tier 2:
 ---   1. Parallel workers (`uv.new_thread`) cannot call Neovim's `vim.api.nvim_strwidth` or
 ---      `vim.fn.strdisplaywidth` because those APIs only exist on the main thread. Without the
 ---      shared read-only `width_cache` table, every row containing any non-ASCII character (e.g. CJK/UTF-8)
 ---      would be deferred to `slow_rows` and re-scanned single-threaded on the main thread.
----   2. Even on the main thread, calling `nvim_strwidth` per field allocates a Lua string and
----      crosses the C API boundary, making CJK-heavy CSVs significantly slower.
+---   2. Even on the main thread, copying and measuring every field slows down CJK-heavy CSVs.
 ---   3. Learning codepoints lazily from Neovim avoids bundling Unicode width tables and keeps
 ---      zero startup cost while staying exact across `'ambiwidth'`, `'isprint'`, `'emoji'`,
 ---      and `setcellwidths()` (applied on `M.reset()` / buffer parse).
@@ -32,7 +31,6 @@ local CACHE_WIDTH_BIAS = 1 -- stored value = `cells + 1` so valid widths never c
 local MAX_SAFE_CELLS = 4 -- reject abnormally wide control/escape expansions from caching
 
 -- ASCII & memline byte constants.
-local ASCII_TAB = 0x09 -- '\t' (requires column-relative tab-stop expansion via `strdisplaywidth`)
 local ASCII_PRINT_MIN = 0x20 -- ' ' (first printable ASCII)
 local ASCII_DEL = 0x7F -- DEL control character
 local ASCII_LIMIT = 0x80 -- first non-ASCII byte
@@ -162,7 +160,16 @@ function M.learn(codepoint, bytes, offset, byte_len)
   return encoded
 end
 
---- Tier 2 fallback: exact Neovim display width via `nvim_strwidth` (or `strdisplaywidth` if tabbed).
+pcall(ffi.cdef, "void *memchr(const void *s, int c, size_t n);")
+pcall(ffi.cdef, "int linetabsize_col(int startcol, const uint8_t *s);")
+local has_linetabsize, linetabsize_col = pcall(function()
+  return ffi.C.linetabsize_col
+end)
+-- Keep the capacity outside the hot path's ffi.sizeof on variable-length arrays.
+local capacity = 8192
+local scratch = ffi.new("uint8_t[?]", capacity)
+
+--- Tier 2 runs on the main thread. Neovim 0.10/0.11 undercount controls in nvim_strwidth.
 ---@param bytes ffi.cdata* const uint8_t*
 ---@param start_pos integer 0-based start offset
 ---@param end_pos integer 0-based exclusive end offset
@@ -173,27 +180,24 @@ function M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
   if len <= 0 then
     return 0
   end
-  local has_tab = false
-  local effective_len = len
-  local nul_byte = from_memline and MEMLINE_NUL or 0
-  for offset = 0, len - 1 do
-    local byte = bytes[start_pos + offset]
-    if byte == nul_byte then
-      -- Truncate at embedded NUL (matches C-string width semantics and avoids Vimscript Blob errors).
-      effective_len = offset
-      break
-    elseif byte == ASCII_TAB then
-      has_tab = true
-    end
+  local src = bytes + start_pos
+  -- Preserve C-string truncation for both Lua strings and memline's LF-encoded NUL.
+  local nul = ffi.C.memchr(src, from_memline and MEMLINE_NUL or 0, len)
+  if nul ~= nil then
+    len = tonumber(ffi.cast("const uint8_t *", nul) - src)
   end
-  if effective_len <= 0 then
-    return 0
+  if not has_linetabsize then
+    return strdisplaywidth(ffi.string(src, len), start_pos)
   end
-  local str = ffi.string(bytes + start_pos, effective_len)
-  if has_tab then
-    return strdisplaywidth(str, start_pos)
+  -- Terminate the slice without writing into Neovim's line or the source Lua string.
+  if len >= capacity then
+    local size = math.max(len + 1, capacity * 2)
+    scratch = ffi.new("uint8_t[?]", size)
+    capacity = size
   end
-  return nvim_strwidth(str)
+  ffi.copy(scratch, src, len)
+  scratch[len] = 0
+  return linetabsize_col(start_pos, scratch) - start_pos
 end
 
 --- Exact display width of byte slice `[start_pos, end_pos)` of pointer `bytes`.

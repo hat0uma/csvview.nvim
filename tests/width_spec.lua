@@ -142,6 +142,21 @@ describe("width differential against Neovim public API", function()
     end
   end)
 
+  it("measures only the field slice at its starting column, including after scratch growth", function()
+    for _, field in ipairs({ string.rep("x", 8191) .. "\001", "\t\127", "😀", "\007" }) do
+      local line = "abc," .. field .. ",tail"
+      local ptr = ffi.cast("const uint8_t *", line)
+      assert.equals(vim.fn.strdisplaywidth(field, 4), width.field_width_ptr(ptr, 4, 4 + #field))
+    end
+  end)
+
+  it("truncates at memline's encoded NUL only for memline input", function()
+    local line = "a,\001\nb"
+    local ptr = ffi.cast("const uint8_t *", line)
+    assert.equals(vim.fn.strdisplaywidth("\001", 2), width.field_width_ptr(ptr, 2, #line, true))
+    assert.equals(vim.fn.strdisplaywidth("\001\nb", 2), width.field_width_ptr(ptr, 2, #line, false))
+  end)
+
   it("tracks option generation and invalidates cache on sync_options()", function()
     vim.o.ambiwidth = "single"
     width.reset()
