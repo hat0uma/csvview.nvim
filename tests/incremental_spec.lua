@@ -124,6 +124,84 @@ describe("incremental metrics", function()
     return lines
   end
 
+  for _, workers in ipairs({ 0, 2 }) do
+    it("measures the rightmost cell without wrapping before attach (workers=" .. workers .. ")", function()
+      vim.wo.wrap = true
+      opts.parser.workers = workers
+      local line = string.rep("a", api.nvim_win_get_width(0) - 2) .. ",😀"
+      local lines = { "# first", "# second" }
+      for i = 3, 5000 do
+        lines[i] = line
+      end
+      local view = enable(lines)
+      assert.is_false(vim.wo.wrap)
+      assert.equals(2, view.metrics:column_width(2))
+      assert.equals(2, view.metrics:_segments(3)[1].display_width)
+    end)
+  end
+
+  it("restores wrap before reporting a scan failure", function()
+    vim.wo.wrap = true
+    local parser = Parser.new(buf, opts.parser, '"', ",")
+    local metrics = Metrics:new(buf, opts, parser)
+    parser.scan_record = function()
+      assert.is_false(vim.wo.wrap)
+      error("simulated scan failure")
+    end
+    local failure
+    metrics:compute_buffer(function(err)
+      assert.is_true(vim.wo.wrap)
+      failure = err
+    end)
+    metrics:flush()
+    metrics:dispose()
+    assert.matches("simulated scan failure", failure)
+  end)
+
+  it("uses the CSV window's tab stops after switching windows during a scan", function()
+    one_step_per_slice()
+    vim.wo.wrap = true
+    vim.bo[buf].tabstop = 4
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "# first", "# second", "a,\tX" })
+    csvview.enable(buf, opts)
+    assert.is_false(csvview.is_enabled(buf))
+    local other = api.nvim_create_buf(false, true)
+    local win = api.nvim_open_win(other, true, { relative = "editor", width = 30, height = 3, row = 0, col = 0 })
+    vim.wo[win].wrap = true
+    vim.bo[other].tabstop = 8
+    local ok, err = pcall(function()
+      assert(vim.wait(2000, function()
+        return csvview.is_enabled(buf)
+      end))
+      local metrics = views.get(buf).metrics
+      assert.equals(3, metrics:column_width(2))
+      assert.equals(3, metrics:_segments(3)[1].display_width)
+      assert.equals(win, api.nvim_get_current_win())
+      assert.is_true(vim.wo[win].wrap)
+    end)
+    api.nvim_buf_delete(other, { force = true })
+    assert(ok, err)
+  end)
+
+  it("measures a hidden CSV without changing the active window's wrap", function()
+    one_step_per_slice()
+    local line = string.rep("a", api.nvim_win_get_width(0) - 2) .. ",😀"
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "# first", "# second", line })
+    csvview.enable(buf, opts)
+    assert.is_false(csvview.is_enabled(buf))
+    vim.cmd("enew")
+    vim.wo.wrap = true
+    assert(vim.wait(2000, function()
+      return csvview.is_enabled(buf)
+    end))
+    local metrics = views.get(buf).metrics
+    assert.equals(2, metrics:column_width(2))
+    assert.equals(2, metrics:_segments(3)[1].display_width)
+    assert.is_true(vim.wo.wrap)
+    api.nvim_win_set_buf(0, buf)
+    assert.is_false(vim.wo.wrap)
+  end)
+
   for _, change in ipairs({ "insertion", "deletion" }) do
     it("restarts a pending scan after a missed " .. change .. " without losing callbacks", function()
       one_step_per_slice()
@@ -336,9 +414,11 @@ describe("incremental metrics", function()
     local lines = vim.split(("row,123\n"):rep(300), "\n", { trimempty = true })
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     scheduler.run = run_one_step
+    vim.wo.wrap = true
     csvview.enable(buf, opts)
     assert.is_false(csvview.is_enabled(buf))
     csvview.disable(buf)
+    assert.is_true(vim.wo.wrap)
     assert.is_true(job:is_idle())
     vim.wait(30, function()
       return csvview.is_enabled(buf)

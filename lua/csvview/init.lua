@@ -374,6 +374,15 @@ function M.setup(opts)
   -- Register autocmds
   local group = vim.api.nvim_create_augroup("csvview", {})
   register_autocmds({
+    { -- A buffer can finish parsing while it has no window.
+      event = "BufWinEnter",
+      callback = function(args)
+        local view = views.get(args.buf)
+        if view and vim.api.nvim_get_current_buf() == args.buf then
+          view:setup_window(0)
+        end
+      end,
+    },
     { -- `CursorMoved` is necessary to hide the overlays when the cursor is underneath them.
       event = { "WinEnter", "WinScrolled", "WinResized", "VimResized", "CursorMoved" },
       callback = function()

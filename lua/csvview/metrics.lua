@@ -235,6 +235,31 @@ function Metrics:_check_open_quote_eof(first, last, terminated, bptr)
   self._open_quote_candidate = self._parser:scan_single_widths(last, bptr)
 end
 
+-- Neovim measures tabs and wide characters using the current window. Match the
+-- attached view even during initial parsing, before attach sets 'nowrap'.
+local function measure_nowrap(fn)
+  if not vim.wo.wrap then
+    return fn()
+  end
+  vim.api.nvim_command("noautocmd setlocal nowrap")
+  local ok, result = pcall(fn)
+  vim.api.nvim_command("noautocmd setlocal wrap")
+  if not ok then
+    error(result, 0)
+  end
+  return result
+end
+
+function Metrics:with_context(fn)
+  local bufnr = self._parser.reader.bufnr
+  if bufnr and bufnr ~= vim.api.nvim_get_current_buf() then
+    return vim.api.nvim_buf_call(bufnr, function()
+      return measure_nowrap(fn)
+    end)
+  end
+  return measure_nowrap(fn)
+end
+
 function Metrics:step(units, budget_ns)
   width_mod.sync_options()
 
@@ -421,7 +446,9 @@ function Metrics:finish(err)
   self._seg_gen = self._seg_gen + 1
   local widths_changed = false
   if not err then
-    widths_changed = self:_recompute_globals()
+    widths_changed = self:with_context(function()
+      return self:_recompute_globals()
+    end)
   end
   local callbacks, changed, started_at, notified_slow =
     self._callbacks, self._changed, self._started_at, self._notified_slow
@@ -505,14 +532,18 @@ function Metrics:_segments(lnum, kind, bptr)
   if self._seg_lnum == lnum and self._seg_cache_gen == self._seg_gen and self._seg_width_gen == width_gen then
     return self._seg_buf, self._seg_nf
   end
+  local segs, nf
   if kind == nil then
     kind = self._store:line(lnum)
     if not kind then
       return self._parser._segs, 0
     end
-    bptr = self._parser.reader:buf_ptr()
+    self:with_context(function()
+      segs, nf = self._parser:parse_line_segments(lnum, kind, self._parser.reader:buf_ptr())
+    end)
+  else
+    segs, nf = self._parser:parse_line_segments(lnum, kind, bptr)
   end
-  local segs, nf = self._parser:parse_line_segments(lnum, kind, bptr)
   self._seg_lnum = lnum
   self._seg_cache_gen = self._seg_gen
   self._seg_width_gen = width_gen

@@ -222,42 +222,43 @@ function View:render_lines(top_lnum, bot_lnum)
   end
 end
 
---- Render visible spans, skipping lines represented by a closed fold.
-function View:render_window(winid, top, bot)
-  local height = api.nvim_win_get_height(winid)
-  if bot - top <= height or not api.nvim_get_option_value("foldenable", { win = winid }) then
+--- Render visible spans in the current window, skipping closed folds.
+local function render_visible(self, top, bot)
+  local height = api.nvim_win_get_height(0)
+  if bot - top <= height or not vim.wo.foldenable then
     self:render_lines(top, bot)
-    self:_schedule_eviction()
     return
   end
 
-  local spans = api.nvim_win_call(winid, function()
-    local visible = {}
-    local lnum, span_start = top, top
-    for _ = 1, height do
-      if lnum > bot then
-        break
-      end
-      local fold_end = vim.fn.foldclosedend(lnum)
-      if fold_end == -1 then
-        lnum = lnum + 1
-      else
-        if span_start < lnum then
-          visible[#visible + 1] = span_start
-          visible[#visible + 1] = lnum - 1
-        end
-        lnum = fold_end + 1
-        span_start = lnum
-      end
+  local lnum, span_start = top, top
+  for _ = 1, height do
+    if lnum > bot then
+      break
     end
-    if span_start < lnum then
-      visible[#visible + 1] = span_start
-      visible[#visible + 1] = lnum - 1
+    local fold_end = vim.fn.foldclosedend(lnum)
+    if fold_end == -1 then
+      lnum = lnum + 1
+    else
+      if span_start < lnum then
+        self:render_lines(span_start, lnum - 1)
+      end
+      lnum = fold_end + 1
+      span_start = lnum
     end
-    return visible
-  end)
-  for i = 1, #spans, 2 do
-    self:render_lines(spans[i], spans[i + 1])
+  end
+  if span_start < lnum then
+    self:render_lines(span_start, lnum - 1)
+  end
+end
+
+function View:render_window(winid, top, bot)
+  -- Decoration callbacks can run with another window's wrap and tab stops.
+  if api.nvim_get_current_win() == winid then
+    render_visible(self, top, bot)
+  else
+    api.nvim_win_call(winid, function()
+      render_visible(self, top, bot)
+    end)
   end
   self:_schedule_eviction()
 end
