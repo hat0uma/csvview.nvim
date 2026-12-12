@@ -118,6 +118,33 @@ describe("worker pool", function()
     pool:submit(done2)
   end)
 
+  it("signals failed jobs when workers cannot decode the shared configuration", function()
+    local encode = vim.mpack.encode
+    local calls = 0
+    vim.mpack.encode = function()
+      calls = calls + 1
+      return "\xc1" -- Reserved MessagePack byte
+    end
+    local ok, pool = pcall(WorkerPool.new, {
+      workers = 2,
+      job_cdef = TEST_JOB_CDEF,
+      job_type = "CsvViewTestPoolJob",
+      worker_factory = test_factory,
+    })
+    vim.mpack.encode = encode
+    assert(ok and pool)
+    for _ = 1, 2 do
+      pool:submit(assert(pool:acquire()))
+    end
+    for _ = 1, 2 do
+      local slot = assert(pool:wait_any())
+      assert.is_false(slot.ok)
+      pool:release(slot)
+    end
+    pool:shutdown()
+    assert.equals(1, calls)
+  end)
+
   it("invokes on_slot_free for partially initialized slots when M.new aborts mid-loop", function()
     local inited = {}
     local freed = {}

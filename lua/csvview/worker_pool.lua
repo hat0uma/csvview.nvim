@@ -93,28 +93,12 @@ end
 --- OS-independent worker loop executed inside each `vim.uv.new_thread` LuaJIT VM.
 --- Must NOT capture any upvalues. Note: luv silently drops arguments past index 9 (`LUV_THREAD_MAXNUM_ARG = 9`).
 ---@param ctrl_bytes string
----@param job_cdef string
----@param job_ptr_type string
----@param factory_bc string
+---@param config_bytes string MessagePack-encoded job configuration shared by all workers
 ---@param sem_factory_bc string
 ---@param go_handle CsvView.Semaphore.Handle
 ---@param slot_done_handle CsvView.Semaphore.Handle
 ---@param any_done_handle CsvView.Semaphore.Handle
----@param worker_package_path string
-local function pool_worker_main(
-  ctrl_bytes,
-  job_cdef,
-  job_ptr_type,
-  factory_bc,
-  sem_factory_bc,
-  go_handle,
-  slot_done_handle,
-  any_done_handle,
-  worker_package_path
-)
-  if worker_package_path ~= "" then
-    package.path = worker_package_path .. ";" .. package.path
-  end
+local function pool_worker_main(ctrl_bytes, config_bytes, sem_factory_bc, go_handle, slot_done_handle, any_done_handle)
   local ffi_t = require("ffi")
   ffi_t.cdef([[
     typedef struct {
@@ -128,6 +112,7 @@ local function pool_worker_main(
   ffi_t.copy(box, ctrl_bytes, ffi_t.sizeof("void *") --[[@as integer]])
   local ctrl = ffi_t.cast("CsvViewWorkerCtrl *", box[0]) --[[@as CsvView.WorkerCtrl]]
 
+  -- Attach before decoding so even a failed initialization can signal completion.
   local attach_sem = assert(loadstring(sem_factory_bc))(ffi_t)
   local go_sem = attach_sem(go_handle)
   local slot_done_sem = attach_sem(slot_done_handle)
@@ -136,9 +121,13 @@ local function pool_worker_main(
   local job = nil
   local process_fn = nil
   local init_ok, job_or_err, fn_or_err = pcall(function()
-    ffi_t.cdef(job_cdef)
-    local typed_job = ffi_t.cast(job_ptr_type, ffi_t.cast("uintptr_t", ctrl.payload_ptr))
-    local factory = assert(loadstring(factory_bc))
+    local config = vim.mpack.decode(config_bytes)
+    if config.package_path ~= "" then
+      package.path = config.package_path .. ";" .. package.path
+    end
+    ffi_t.cdef(config.job_cdef)
+    local typed_job = ffi_t.cast(config.job_ptr_type, ffi_t.cast("uintptr_t", ctrl.payload_ptr))
+    local factory = assert(loadstring(config.factory_bc))
     return typed_job, factory(ffi_t)
   end)
   if init_ok and type(fn_or_err) == "function" then
@@ -208,8 +197,15 @@ function M.new(opts)
     return nil
   end
 
-  local dump_ok, factory_bc = pcall(string.dump, opts.worker_factory)
-  if not dump_ok or type(factory_bc) ~= "string" then
+  local config_ok, config_bytes = pcall(function()
+    return vim.mpack.encode({
+      job_cdef = job_cdef,
+      job_ptr_type = job_ptr_type,
+      factory_bc = string.dump(opts.worker_factory),
+      package_path = opts.package_path or "",
+    })
+  end)
+  if not config_ok then
     return nil
   end
 
@@ -255,7 +251,6 @@ function M.new(opts)
   }, WorkerPool)
 
   local any_done_handle = any_done_sem:export()
-  local worker_package_path = opts.package_path or ""
   local created = 0
   local on_slot_init = opts.on_slot_init
   local init_ok = pcall(function()
@@ -292,14 +287,11 @@ function M.new(opts)
       self._threads[slot_id + 1] = uv.new_thread(
         pool_worker_main,
         ptr_to_bytes(ctrls + slot_id),
-        job_cdef,
-        job_ptr_type,
-        factory_bc,
+        config_bytes,
         sem_factory_bc,
         go_sem:export(),
         slot_done_sem:export(),
-        any_done_handle,
-        worker_package_path
+        any_done_handle
       )
       created = slot_id + 1
     end
