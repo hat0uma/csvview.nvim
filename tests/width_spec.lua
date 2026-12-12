@@ -105,7 +105,7 @@ describe("width differential against Neovim public API", function()
     end)
   end
 
-  it("matches strdisplaywidth on complex clusters, tabs, controls, NUL, and invalid UTF-8", function()
+  it("matches strdisplaywidth on complex clusters, tabs, controls, and invalid UTF-8", function()
     width.reset()
     local cases = {
       "",
@@ -130,10 +130,6 @@ describe("width differential against Neovim public API", function()
       assert.equals(vim.fn.strdisplaywidth(s, 0), ptr_width(s), "mismatch for: " .. vim.inspect(s))
     end
 
-    -- Embedded NUL truncates like C strings / Neovim memline
-    local nul_str = "abc\0def"
-    assert.equals(3, ptr_width(nul_str))
-
     -- Common General Punctuation stays cacheable (not forced to Tier-2 slow_rows)
     for _, cp in ipairs({ 0x2013, 0x2014, 0x2019, 0x2022, 0x2026 }) do
       local ch = encode_utf8(cp)
@@ -150,11 +146,15 @@ describe("width differential against Neovim public API", function()
     end
   end)
 
-  it("truncates at memline's encoded NUL only for memline input", function()
-    local line = "a,\001\nb"
-    local ptr = ffi.cast("const uint8_t *", line)
-    assert.equals(vim.fn.strdisplaywidth("\001", 2), width.field_width_ptr(ptr, 2, #line, true))
-    assert.equals(vim.fn.strdisplaywidth("\001\nb", 2), width.field_width_ptr(ptr, 2, #line, false))
+  it("measures embedded NUL and the rest of the field in Lua and memline input", function()
+    for _, field in ipairs({ "abc\0def", "\0a", "a\0", "a\0\0b", "\0", "a\0\tbc", "東京\0😀" }) do
+      local line = "a," .. field .. ",tail"
+      local memline = line:gsub("%z", "\n")
+      local expected = vim.fn.strdisplaywidth(field:gsub("%z", "^@"), 2)
+      local stop = 2 + #field
+      assert.equals(expected, width.field_width_ptr(ffi.cast("const uint8_t *", line), 2, stop, false))
+      assert.equals(expected, width.field_width_ptr(ffi.cast("const uint8_t *", memline), 2, stop, true))
+    end
   end)
 
   it("tracks option generation and invalidates cache on sync_options()", function()

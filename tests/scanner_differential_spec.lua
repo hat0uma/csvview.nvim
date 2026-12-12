@@ -7,11 +7,12 @@ local parallel = require("csvview.parser.parallel")
 local snapshot_metrics = require("tests.metrics_snapshot")
 
 describe("differential parser verification", function()
-  local buf, saved_ambiwidth, saved_fillchars, saved_listchars, saved_wrap
+  local buf, saved_ambiwidth, saved_fillchars, saved_listchars, saved_wrap, saved_display
 
   before_each(function()
     config.setup()
     saved_wrap = vim.wo.wrap
+    saved_display = vim.o.display
     saved_ambiwidth = vim.o.ambiwidth
     saved_fillchars = vim.o.fillchars
     saved_listchars = vim.o.listchars
@@ -20,6 +21,7 @@ describe("differential parser verification", function()
 
   after_each(function()
     vim.wo.wrap = saved_wrap
+    vim.o.display = saved_display
     vim.o.ambiwidth = saved_ambiwidth
     vim.o.fillchars = saved_fillchars
     vim.o.listchars = saved_listchars
@@ -439,6 +441,23 @@ describe("differential parser verification", function()
     verify_all_engines(lines, {
       parser = { delimiter = ",", quote_char = '"', max_lookahead = 30 },
     }, "consecutive boundary prediction misses")
+  end)
+
+  it("matches buffer display widths for embedded NUL with and without uhex", function()
+    local lines = { "abc\0def", "\0", "a\0\0b", "a\0\tbc", "東京\0😀" }
+    for _, display in ipairs({ "lastline", "lastline,uhex" }) do
+      vim.o.display = display
+      local snapshot = verify_all_engines(lines, { parser = { delimiter = "," } }, display)
+      local widest = 0
+      api.nvim_buf_call(buf, function()
+        for i, row in ipairs(snapshot.rows) do
+          local cells = vim.fn.virtcol({ i, "$" }) - 1
+          assert.equals(cells, row.fields[1][3])
+          widest = math.max(widest, cells)
+        end
+      end)
+      assert.equals(widest, snapshot.columns[1])
+    end
   end)
 
   it("matches in-memory input when force_repair (embedded NUL) mixes with cross-block multiline", function()

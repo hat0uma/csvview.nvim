@@ -30,11 +30,10 @@ local CACHE_UNSAFE = 255 -- must always fall back to Tier 2
 local CACHE_WIDTH_BIAS = 1 -- stored value = `cells + 1` so valid widths never collide with `CACHE_EMPTY`
 local MAX_SAFE_CELLS = 4 -- reject abnormally wide control/escape expansions from caching
 
--- ASCII & memline byte constants.
+-- ASCII byte constants.
 local ASCII_PRINT_MIN = 0x20 -- ' ' (first printable ASCII)
 local ASCII_DEL = 0x7F -- DEL control character
 local ASCII_LIMIT = 0x80 -- first non-ASCII byte
-local MEMLINE_NUL = 0x0A -- Neovim memline encodes embedded NUL bytes as LF (`\n`)
 
 -- Unicode BMP ranges excluded from caching (see `is_cacheable_bmp` for why each range is unsafe).
 local C1_CTRL_END = 0x00A0
@@ -173,7 +172,7 @@ local scratch = ffi.new("uint8_t[?]", capacity)
 ---@param bytes ffi.cdata* const uint8_t*
 ---@param start_pos integer 0-based start offset
 ---@param end_pos integer 0-based exclusive end offset
----@param from_memline? boolean true if `bytes` comes from `ml_get_buf` (where `MEMLINE_NUL` encodes NUL)
+---@param from_memline? boolean true if `bytes` comes from `ml_get_buf` (NUL already encoded as LF)
 ---@return integer
 function M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
   local len = end_pos - start_pos
@@ -181,10 +180,10 @@ function M.slow_width_ptr(bytes, start_pos, end_pos, from_memline)
     return 0
   end
   local src = bytes + start_pos
-  -- Preserve C-string truncation for both Lua strings and memline's LF-encoded NUL.
-  local nul = ffi.C.memchr(src, from_memline and MEMLINE_NUL or 0, len)
-  if nul ~= nil then
-    len = tonumber(ffi.cast("const uint8_t *", nul) - src)
+  -- Match memline's LF encoding so Neovim measures the entire field, including tabs after NUL.
+  if not from_memline and ffi.C.memchr(src, 0, len) ~= nil then
+    local text = ffi.string(src, len):gsub("%z", "\n")
+    return strdisplaywidth(text, start_pos)
   end
   if not has_linetabsize then
     return strdisplaywidth(ffi.string(src, len), start_pos)
