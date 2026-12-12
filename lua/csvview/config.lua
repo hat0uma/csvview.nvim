@@ -104,8 +104,8 @@ M.defaults = {
     --- @type string
     quote_char = '"',
 
-    --- The comment prefix characters
-    --- If the line starts with one of these characters, it is treated as a comment.
+    --- Each comment prefix must be a non-empty string. Use {} to disable prefix matching.
+    --- Lines starting with any of these prefixes are treated as comments.
     --- Comment lines are not displayed in tabular format.
     --- You can also specify it on the command line.
     --- e.g:
@@ -386,12 +386,22 @@ M._highlight_links = {
   [HL.InfoScoreBar] = "Special",
 }
 
+---@param prefixes string[]
+function M.validate_comments(prefixes)
+  for i, prefix in ipairs(prefixes) do
+    if type(prefix) ~= "string" or prefix == "" then
+      error(("csvview: parser.comments[%d] must be a non-empty string"):format(i))
+    end
+  end
+end
+
 --- Merge two configuration tables.
 ---@param internal CsvView.InternalOptions
 ---@param user CsvView.Options
 ---@return CsvView.InternalOptions
 local function merge_config(internal, user)
   local config = vim.tbl_deep_extend("force", internal, user)
+  M.validate_comments(config.parser.comments)
 
   -- Do not merge delimiter.ft, prioritize user settings
   -- This considers cases like disabling the default ft mappings for csv and tsv.

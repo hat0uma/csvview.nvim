@@ -35,6 +35,7 @@ end
 local function reapply(bufnr, view, opts)
   local merged = vim.tbl_deep_extend("force", view.opts, opts) --[[@as CsvView.InternalOptions]]
   if not vim.deep_equal(merged.parser, view.opts.parser) then
+    config.validate_comments(merged.parser.comments)
     M.disable(bufnr)
     M.enable(bufnr, merged)
     return
@@ -70,11 +71,10 @@ function M.enable(bufnr, opts)
   if attached then
     return reapply(bufnr, attached, opts or {})
   end
+  opts = config.get(opts) ---@diagnostic disable-line: cast-local-type
   if pending_attach[bufnr] then
     pending_attach[bufnr]()
   end
-
-  opts = config.get(opts) ---@diagnostic disable-line: cast-local-type
 
   local quote_char = util.resolve_quote_char(opts)
   local delimiter, delimiter_detected, delimiter_scores = util.resolve_delimiter(bufnr, opts, quote_char)

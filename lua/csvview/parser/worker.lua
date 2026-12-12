@@ -84,28 +84,29 @@ M.JOB_CDEF = [[
 
 --- Upvalue-free worker factory executed once per worker thread by `WorkerPool`.
 --- Returns a per-job handler `process(job)` organized into three clear responsibilities:
----   1. Start-State Oracle (`csvview.parser.oracle`)
+---   1. Block boundary prediction (`csvview.parser.boundary_predictor`)
 ---   2. Unified CSV line parser (`scan_line` / `scan_multiline_record`)
 ---   3. Per-worker block accumulator (`begin_job` / `write_row` / `fold_row_widths` / `finish_job`)
 ---@param ffi_t table Worker-local `ffi` module
 ---@return fun(job: CsvView.ScanJob)
 function M.create_handler(ffi_t)
   local bit_t = require("bit")
-  local oracle_t = require("csvview.parser.oracle")
+  local lexer = require("csvview.parser.lexer")
+  local predictor = require("csvview.parser.boundary_predictor")
   local utf8_t = require("csvview.utf8")
 
   local band, bor, lshift, rshift = bit_t.band, bit_t.bor, bit_t.lshift, bit_t.rshift
   local decode_bmp = utf8_t.decode_bmp
-  local fill_cls = oracle_t.fill_cls
-  local match_comment_prefixes = oracle_t.match_comment_prefixes
-  local speculate_start = oracle_t.speculate_start
+  local fill_cls = lexer.fill_cls
+  local is_packed_comment = lexer.is_packed_comment
+  local predict_start = predictor.predict_start
   local C_t = ffi_t.C
 
-  local CLS_ASCII = oracle_t.CLS_ASCII
-  local CLS_DELIM = oracle_t.CLS_DELIM
-  local CLS_QUOTE = oracle_t.CLS_QUOTE
-  local CLS_WIDE = oracle_t.CLS_WIDE
-  local CLS_END = oracle_t.CLS_END
+  local CLS_ASCII = lexer.CLS_ASCII
+  local CLS_DELIM = lexer.CLS_DELIM
+  local CLS_QUOTE = lexer.CLS_QUOTE
+  local CLS_WIDE = lexer.CLS_WIDE
+  local CLS_END = lexer.CLS_END
 
   -- Fixed Store ABI constants (asserted at module load on the main thread).
   local COMMENT_KIND = 0
@@ -472,7 +473,7 @@ function M.create_handler(ffi_t)
   return function(job)
     local delim_byte, quote_byte = job.delim, job.quote
     if delim_byte ~= last_delim or quote_byte ~= last_quote then
-      fill_cls(cls, delim_byte, quote_byte)
+      fill_cls(cls, delim_byte, quote_byte, true)
       last_delim, last_quote = delim_byte, quote_byte
     end
 
@@ -489,7 +490,7 @@ function M.create_handler(ffi_t)
 
     begin_job(job)
 
-    local speculated_in_quote, row, pos = speculate_start(
+    local speculated_in_quote, row, pos = predict_start(
       cls,
       data,
       nrows,
@@ -508,14 +509,7 @@ function M.create_handler(ffi_t)
     local uniform_fields = -1
 
     while row < nrows do
-      local is_comment = false
-      if comment_lines > 0 and start_lnum + row <= comment_lines then
-        is_comment = true
-      elseif num_comments > 0 and data[pos] ~= 0 then
-        is_comment = match_comment_prefixes(data, pos, comment_buf, num_comments)
-      end
-
-      if is_comment then
+      if is_packed_comment(data, pos, start_lnum + row, comment_lines, comment_buf, num_comments) then
         write_row(row, COMMENT_KIND, 0, 0, 0, 0)
         uniform = 0
         while data[pos] ~= 0 do

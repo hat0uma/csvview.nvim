@@ -1,78 +1,11 @@
---- Pure LuaJIT speculative start-state oracle (csveee-style 2-state record arity scoring)
---- and shared byte-classification / comment-prefix helpers for parallel CSV workers.
---- No `vim` dependency; safe to `require` directly inside `vim.uv.new_thread` workers.
+--- Predict whether a worker block starts inside a quoted field.
+local lexer = require("csvview.parser.lexer")
+local CLS_ASCII, CLS_DELIM, CLS_QUOTE, CLS_END = lexer.CLS_ASCII, lexer.CLS_DELIM, lexer.CLS_QUOTE, lexer.CLS_END
+local is_packed_comment = lexer.is_packed_comment
 
-local bit = require("bit")
-
-local bor, lshift = bit.bor, bit.lshift
-
----@class CsvView.ScanOracle
 local M = {}
 
--- Byte classification table values (`uint8_t[256]`) shared between oracle and parser.
-M.CLS_ASCII = 0 -- printable ASCII (not delimiter, quote, or NUL)
-M.CLS_DELIM = 1 -- single-byte field delimiter
-M.CLS_QUOTE = 2 -- quote byte (higher priority than delimiter when equal)
-M.CLS_WIDE = 3 -- control byte (< 0x20) or non-ASCII (>= 0x7F)
-M.CLS_END = 4 -- NUL line terminator (0x00)
-
-local CLS_ASCII = M.CLS_ASCII
-local CLS_DELIM = M.CLS_DELIM
-local CLS_QUOTE = M.CLS_QUOTE
-local CLS_WIDE = M.CLS_WIDE
-local CLS_END = M.CLS_END
-
---- Populate a 256-entry byte classification table for single-byte `delim_byte` and `quote_byte`.
---- Quote takes precedence over delimiter.
----@param cls ffi.cdata* uint8_t[256]
----@param delim_byte integer
----@param quote_byte integer
-function M.fill_cls(cls, delim_byte, quote_byte)
-  for byte = 0, 255 do
-    if byte == 0 then
-      cls[byte] = CLS_END
-    elseif byte == quote_byte then
-      cls[byte] = CLS_QUOTE
-    elseif byte == delim_byte then
-      cls[byte] = CLS_DELIM
-    elseif byte < 0x20 or byte >= 0x7F then
-      cls[byte] = CLS_WIDE
-    else
-      cls[byte] = CLS_ASCII
-    end
-  end
-end
-
---- Check whether the NUL-terminated line at `data[pos..]` starts with any packed comment prefix.
---- `comment_buf` encodes `num_comments` entries as `[len_lo, len_hi, bytes...]`.
----@param data ffi.cdata* const uint8_t*
----@param pos integer 0-based byte offset of line start
----@param comment_buf ffi.cdata*? const uint8_t*
----@param num_comments integer
----@return boolean
-function M.match_comment_prefixes(data, pos, comment_buf, num_comments)
-  ---@cast comment_buf -nil
-  local offset = 0
-  for _ = 1, num_comments do
-    local prefix_len = bor(comment_buf[offset], lshift(comment_buf[offset + 1], 8))
-    offset = offset + 2
-    local matched = true
-    for j = 0, prefix_len - 1 do
-      local data_byte = data[pos + j]
-      if data_byte == 0 or data_byte ~= comment_buf[offset + j] then
-        matched = false
-        break
-      end
-    end
-    if matched then
-      return true
-    end
-    offset = offset + prefix_len
-  end
-  return false
-end
-
---- Structure-only line scan (no display-width calculation) for the speculative start-state oracle.
+--- Probe record structure without measuring display widths.
 ---@param cls ffi.cdata* uint8_t[256]
 ---@param data ffi.cdata* const uint8_t*
 ---@param pos integer 0-based byte offset of line start
@@ -118,7 +51,6 @@ function M.probe_line_struct(cls, data, pos, quote_byte, in_quote)
   end
 end
 
-local match_comment_prefixes = M.match_comment_prefixes
 local probe_line_struct = M.probe_line_struct
 
 --- Score how well parsing up to 3 records starting outside quotes at `(row, pos)` matches `expected_ncols`.
@@ -152,10 +84,7 @@ local function score_outside(
   local score = 0
   local records_scored = 0
   while row < nrows and records_scored < 3 do
-    if
-      (comment_lines > 0 and start_lnum + row <= comment_lines)
-      or (num_comments > 0 and data[pos] ~= 0 and match_comment_prefixes(data, pos, comment_buf, num_comments))
-    then
+    if is_packed_comment(data, pos, start_lnum + row, comment_lines, comment_buf, num_comments) then
       while data[pos] ~= 0 do
         pos = pos + 1
       end
@@ -210,7 +139,7 @@ end
 ---@return integer speculated_in_quote `0` (outside quote) or `1` (inside quote)
 ---@return integer start_row 0-based row index to begin scanning
 ---@return integer start_pos 0-based byte offset of `start_row`
-function M.speculate_start(
+function M.predict_start(
   cls,
   data,
   nrows,
@@ -225,9 +154,7 @@ function M.speculate_start(
   if start_lnum == 1 or expected_ncols <= 0 then
     return 0, 0, 0
   end
-  local first_is_comment = (comment_lines > 0 and start_lnum <= comment_lines)
-    or (num_comments > 0 and data[0] ~= 0 and match_comment_prefixes(data, 0, comment_buf, num_comments))
-  if not first_is_comment then
+  if not is_packed_comment(data, 0, start_lnum, comment_lines, comment_buf, num_comments) then
     local first_fields, first_in_quote = probe_line_struct(cls, data, 0, quote_byte, false)
     if not first_in_quote and first_fields == expected_ncols then
       return 0, 0, 0

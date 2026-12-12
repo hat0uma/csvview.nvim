@@ -148,8 +148,8 @@ end)
     --- @type string
     quote_char = '"',
 
-    --- The comment prefix characters
-    --- If the line starts with one of these characters, it is treated as a comment.
+    --- Each comment prefix must be a non-empty string. Use {} to disable prefix matching.
+    --- Lines starting with any of these prefixes are treated as comments.
     --- Comment lines are not displayed in tabular format.
     --- You can also specify it on the command line.
     --- e.g:

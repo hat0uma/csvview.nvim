@@ -1,4 +1,4 @@
-local ScanReconciler = require("csvview.parser.reconciler")
+local BoundaryReconciler = require("csvview.parser.boundary_reconciler")
 local ScanWorker = require("csvview.parser.worker")
 local Store = require("csvview.store")
 local WorkerPool = require("csvview.worker_pool")
@@ -156,40 +156,6 @@ local function ensure_slot_data_cap(slot, need)
   return typed
 end
 
----@param prefixes string[]
----@return ffi.cdata*? buf
----@return integer num_comments `-1` on allocation failure
-local function pack_comment_prefixes(prefixes)
-  local num_comments = #prefixes
-  if num_comments == 0 then
-    return nil, 0
-  end
-  local total_bytes = 0
-  for idx = 1, num_comments do
-    if #prefixes[idx] > 0xFFFF then
-      -- Length field in the packed buffer is uint16_t; fall back to exact sequential Parser.
-      return nil, -1
-    end
-    total_bytes = total_bytes + 2 + #prefixes[idx]
-  end
-  local raw = C.malloc(total_bytes)
-  if raw == nil then
-    return nil, -1
-  end
-  local buf = ffi.cast("uint8_t *", raw)
-  local offset = 0
-  for idx = 1, num_comments do
-    local prefix = prefixes[idx]
-    local prefix_len = #prefix
-    buf[offset] = prefix_len % 256
-    buf[offset + 1] = math.floor(prefix_len / 256)
-    offset = offset + 2
-    ffi.copy(buf + offset, prefix, prefix_len)
-    offset = offset + prefix_len
-  end
-  return buf, num_comments
-end
-
 --- Pre-warm the BMP width table on up to 256 lines starting at `start_lnum`.
 ---@param cfg CsvView.Parser.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
@@ -225,20 +191,9 @@ end
 ---@param nrows integer
 ---@param block_idx integer 0-based block index within this slice
 ---@param comment_buf_addr ffi.cdata*
----@param num_comments integer
 ---@param expected_ncols integer
 ---@return boolean packed
-local function prepare_block_job(
-  slot,
-  cfg,
-  buf_ptr,
-  start_lnum,
-  nrows,
-  block_idx,
-  comment_buf_addr,
-  num_comments,
-  expected_ncols
-)
+local function prepare_block_job(slot, cfg, buf_ptr, start_lnum, nrows, block_idx, comment_buf_addr, expected_ncols)
   local block_start = start_lnum + block_idx * CAP
   local block_rows = math.min(CAP, nrows - block_idx * CAP)
   local slot_buf = slot_bufs[slot.id]
@@ -297,7 +252,7 @@ local function prepare_block_job(
   job.start_lnum = block_start
   job.comment_lines = cfg.comment_lines
   job.comment_ptr = comment_buf_addr
-  job.ncomments = num_comments
+  job.ncomments = cfg.num_comments
   job.block_idx = block_idx
   job.max_lookahead = cfg.max_lookahead
   job.expected_ncols = expected_ncols
@@ -310,7 +265,7 @@ end
 ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
 ---@param store CsvView.Store
 ---@param first_block_idx integer 1-based Store block index of `block_idx = 0`
----@param state CsvView.ScanReconciler.State
+---@param state CsvView.BoundaryReconciler.State
 local function harvest_block(slot, store, first_block_idx, state)
   local job = slot.job
   local block_idx = job.block_idx
@@ -357,7 +312,7 @@ local function harvest_block(slot, store, first_block_idx, state)
 end
 
 --- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` in parallel using `WorkerPool`
---- and `ScanWorker`, committing results into `store` and reconciling boundaries via `ScanReconciler`.
+--- and `ScanWorker`, committing results into `store` and reconciling boundaries via `BoundaryReconciler`.
 --- Returns `(scanned_lines, mostly_missed)`, or `nil` if parallel scan is disabled/unsupported.
 ---@param parser CsvView.Parser
 ---@param store CsvView.Store
@@ -391,11 +346,7 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
     return nil
   end
 
-  local comment_buf, num_comments = pack_comment_prefixes(cfg.comment_prefixes)
-  if num_comments < 0 then
-    return nil
-  end
-  local comment_buf_addr = comment_buf ~= nil and ptr_to_u64(comment_buf) or ffi.new("uint64_t", 0)
+  local comment_buf_addr = cfg.comment_buf and ptr_to_u64(cfg.comment_buf) or ffi.new("uint64_t", 0)
 
   local has_budget = budget_ns ~= nil and budget_ns > 0 and budget_ns < math.huge
   local start_ns = has_budget and uv.hrtime() or 0
@@ -411,7 +362,7 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
   local expected_ncols = cfg.expected_ncols
   local num_blocks = math.floor((nrows + CAP - 1) / CAP)
   local first_block_idx = math.floor((start_lnum - 1) / CAP) + 1
-  local state = ScanReconciler.new_state()
+  local state = BoundaryReconciler.new_state()
   local next_block_idx = 0
   local failed = false
   local cache_misses = 0
@@ -429,19 +380,7 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
     while next_block_idx < num_blocks and not should_drain() do
       local block_idx = next_block_idx
       next_block_idx = next_block_idx + 1
-      if
-        prepare_block_job(
-          slot,
-          cfg,
-          buf_ptr,
-          start_lnum,
-          nrows,
-          block_idx,
-          comment_buf_addr,
-          num_comments,
-          expected_ncols
-        )
-      then
+      if prepare_block_job(slot, cfg, buf_ptr, start_lnum, nrows, block_idx, comment_buf_addr, expected_ncols) then
         active_pool:submit(slot)
         return true
       end
@@ -478,11 +417,8 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
   local dispatched_blocks = next_block_idx
 
   if not loop_ok or failed then
-    -- Join all running workers before freeing shared `comment_buf` to prevent use-after-free.
+    -- Join all workers before releasing the parser and its shared comment buffer.
     shutdown_pool()
-    if comment_buf ~= nil then
-      C.free(comment_buf)
-    end
     for block_idx = 0, dispatched_blocks - 1 do
       store:reset_block(first_block_idx + block_idx)
     end
@@ -493,12 +429,8 @@ function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, wo
     return nil
   end
 
-  if comment_buf ~= nil then
-    C.free(comment_buf)
-  end
-
   local dispatched_rows = math.min(nrows, dispatched_blocks * CAP)
-  return ScanReconciler.reconcile(
+  return BoundaryReconciler.reconcile(
     parser,
     store,
     buf_ptr,

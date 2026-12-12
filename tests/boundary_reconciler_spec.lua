@@ -1,5 +1,5 @@
+local BoundaryReconciler = require("csvview.parser.boundary_reconciler")
 local Parser = require("csvview.parser")
-local ScanReconciler = require("csvview.parser.reconciler")
 local Store = require("csvview.store")
 local config = require("csvview.config")
 local ffi = require("ffi")
@@ -36,7 +36,7 @@ local function scan_range_exact(parser, store, start_lnum, end_lnum)
   end
 end
 
-describe("scan reconciler (unit tests without worker threads)", function()
+describe("parser.boundary_reconciler", function()
   it("folds slow_rows widths on clean speculation hits without re-scanning other rows", function()
     local lines = {}
     for i = 1, CAP do
@@ -49,14 +49,14 @@ describe("scan reconciler (unit tests without worker threads)", function()
     local bmax = ffi.new("int32_t[3]", 1, 2, 3)
     store:commit_uniform_block(1, 3, bmax, 3, holders)
 
-    local state = ScanReconciler.new_state()
+    local state = BoundaryReconciler.new_state()
     state.spec_inq[0] = 0
     state.end_inq[0] = 0
     state.prefix_rows[0] = 0
     state.suffix_start[0] = CAP
     state.slow_rows[0] = { 9 } -- 0-based slot for line 10
 
-    local scanned, mostly_missed = ScanReconciler.reconcile(parser, store, nil, 1, 1, CAP, 1, CAP, state)
+    local scanned, mostly_missed = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, CAP, 1, CAP, state)
     assert.equals(CAP, scanned)
     assert.is_false(mostly_missed)
     -- "日本語テスト" has display width 12
@@ -73,14 +73,14 @@ describe("scan reconciler (unit tests without worker threads)", function()
     -- Pre-commit block 2 cleanly, mark block 1 as force_repair
     scan_range_exact(parser, store, CAP + 1, CAP + 20)
 
-    local state = ScanReconciler.new_state()
+    local state = BoundaryReconciler.new_state()
     state.force_repair[0] = true
     state.spec_inq[1] = 0
     state.end_inq[1] = 0
     state.prefix_rows[1] = 0
     state.suffix_start[1] = 20
 
-    local scanned, mostly_missed = ScanReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
+    local scanned, mostly_missed = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
     assert.equals(#lines, scanned)
     assert.is_false(mostly_missed)
 
@@ -108,7 +108,7 @@ describe("scan reconciler (unit tests without worker threads)", function()
     local bogus_bmax = ffi.new("int32_t[3]", 99, 99, 99)
     store:commit_uniform_block(2, 3, bogus_bmax, 3, holders)
 
-    local state = ScanReconciler.new_state()
+    local state = BoundaryReconciler.new_state()
     state.spec_inq[0] = 0
     state.end_inq[0] = 1
     state.prefix_rows[0] = 0
@@ -119,7 +119,7 @@ describe("scan reconciler (unit tests without worker threads)", function()
     state.prefix_rows[1] = 0
     state.suffix_start[1] = 20
 
-    local scanned, mostly_missed = ScanReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
+    local scanned, mostly_missed = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
     assert.equals(#lines, scanned)
     assert.is_false(mostly_missed)
 
@@ -150,11 +150,11 @@ describe("scan reconciler (unit tests without worker threads)", function()
       scan_range_exact(parser, store, 1, CAP - 1)
       scan_range_exact(parser, store, CAP + 3, #lines)
 
-      local state = ScanReconciler.new_state()
+      local state = BoundaryReconciler.new_state()
       state.spec_inq[0], state.end_inq[0], state.prefix_rows[0], state.suffix_start[0] = 0, 1, 0, CAP - 1
       state.spec_inq[1], state.end_inq[1], state.prefix_rows[1], state.suffix_start[1] = 1, 0, 2, 20
 
-      local scanned = ScanReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
+      local scanned = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
       assert.equals(#lines, scanned)
       assert.is_false(store.blocks[2].stale)
     end
@@ -165,11 +165,11 @@ describe("scan reconciler (unit tests without worker threads)", function()
       scan_range_exact(parser, store, 1, CAP - 1)
       scan_range_exact(parser, store, CAP + 2, #lines)
 
-      local state = ScanReconciler.new_state()
+      local state = BoundaryReconciler.new_state()
       state.spec_inq[0], state.end_inq[0], state.prefix_rows[0], state.suffix_start[0] = 0, 1, 0, CAP - 1
       state.spec_inq[1], state.end_inq[1], state.prefix_rows[1], state.suffix_start[1] = 1, 0, 1, 20
 
-      local scanned = ScanReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
+      local scanned = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, #lines, 2, #lines, state)
       assert.equals(#lines, scanned)
       assert.is_true(store.blocks[2].stale)
       local k_end = store:line(CAP + 2)
@@ -197,13 +197,13 @@ describe("scan reconciler (unit tests without worker threads)", function()
       local parser, store = make_env(lines)
       scan_range_exact(parser, store, CAP + 4, CAP * 2 - 1)
 
-      local state = ScanReconciler.new_state()
+      local state = BoundaryReconciler.new_state()
       state.force_repair[0] = true
       -- Block 2 guessed open with exact prefix_rows = 3, and leaves trailing open quote at CAP * 2
       state.spec_inq[1], state.end_inq[1], state.prefix_rows[1], state.suffix_start[1] = 1, 1, 3, CAP - 1
 
       local slice_rows = CAP * 2
-      local scanned = ScanReconciler.reconcile(parser, store, nil, 1, 1, slice_rows, 2, #lines, state)
+      local scanned = BoundaryReconciler.reconcile(parser, store, nil, 1, 1, slice_rows, 2, #lines, state)
       -- Trailing open quote at CAP*2 extends scanned past slice_rows to CAP*2+2
       assert.equals(CAP * 2 + 2, scanned)
       assert.is_false(store.blocks[2].stale)
@@ -219,14 +219,15 @@ describe("scan reconciler (unit tests without worker threads)", function()
       lines[i] = "a,b"
     end
     local parser, store = make_env(lines)
-    local state = ScanReconciler.new_state()
+    local state = BoundaryReconciler.new_state()
     for b = 0, num_blocks - 1 do
       state.force_repair[b] = (b < 7) -- 7 / 8 = 87.5% > 75%
       state.spec_inq[b], state.end_inq[b], state.prefix_rows[b], state.suffix_start[b] = 0, 0, 0, CAP
     end
     scan_range_exact(parser, store, CAP * 7 + 1, CAP * 8)
 
-    local scanned, mostly_missed = ScanReconciler.reconcile(parser, store, nil, 1, 1, #lines, num_blocks, #lines, state)
+    local scanned, mostly_missed =
+      BoundaryReconciler.reconcile(parser, store, nil, 1, 1, #lines, num_blocks, #lines, state)
     assert.equals(#lines, scanned)
     assert.is_true(mostly_missed)
   end)

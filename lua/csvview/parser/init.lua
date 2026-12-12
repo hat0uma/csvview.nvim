@@ -1,20 +1,17 @@
 local Store = require("csvview.store")
 local buf_reader = require("csvview.buf_reader")
 local ffi = require("ffi")
+local lexer = require("csvview.parser.lexer")
 local width_mod = require("csvview.width")
 
 local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
 local field_width_ptr = width_mod.field_width_ptr
 local fold_widths = Store.fold_widths
 local reset_block_bmax = Store.reset_block_bmax
-local cast = ffi.cast
-local u8ptr_t = ffi.typeof("const uint8_t *")
 
--- Byte classification values for `Parser._cls`.
-local CLS_ASCII = 0 -- printable ASCII (not delimiter or quote)
-local CLS_DELIM = 1 -- first byte of delimiter
-local CLS_QUOTE = 2 -- quote byte (higher priority than delimiter)
-local CLS_WIDE = 3 -- control byte (< 0x20) or non-ASCII (>= 0x7F)
+-- Keep these constants local so LuaJIT can compare bytes against integer immediates.
+-- With lexer.CLS_ASCII, the x64 trace converted each byte class to a double inside the loop.
+local CLS_ASCII, CLS_DELIM, CLS_QUOTE, CLS_WIDE = lexer.CLS_ASCII, lexer.CLS_DELIM, lexer.CLS_QUOTE, lexer.CLS_WIDE
 
 local seg_t = ffi.typeof([[
   struct {
@@ -139,7 +136,8 @@ end
 ---@field quote_byte integer
 ---@field max_lookahead integer
 ---@field comment_lines integer
----@field comment_prefixes string[]
+---@field comment_buf? ffi.cdata*
+---@field num_comments integer
 ---@field expected_ncols integer
 ---@field prewarmed_width_gen integer
 
@@ -150,13 +148,7 @@ end
 ---@field _delim_len integer
 ---@field _delim_ffi ffi.cdata*
 ---@field _cls ffi.cdata*
----@field _comment_lines? integer
----@field _comment_prefixes string[]
----@field _comment_ptrs ffi.cdata*[]
----@field _comment_lens integer[]
----@field _comment_firsts integer[]
----@field _ncomments integer
----@field _has_empty_comment boolean
+---@field _comments CsvView.Parser.Comments
 ---@field _max_lookahead integer
 ---@field _parallel_cfg? CsvView.Parser.ParallelConfig|false
 ---@field _seg_cap integer
@@ -177,41 +169,11 @@ function Parser.new(input, opts, quote_char, delimiter)
   local delim_len = #delimiter
   local delim_first = delimiter:byte()
 
-  -- Class table: quote check has higher priority than delimiter check.
   local cls = ffi.new("uint8_t[256]")
-  for byte = 0, 255 do
-    if byte == quote_byte then
-      cls[byte] = CLS_QUOTE
-    elseif byte == delim_first then
-      cls[byte] = CLS_DELIM
-    elseif byte < 0x20 or byte >= 0x7F then
-      cls[byte] = CLS_WIDE
-    else
-      cls[byte] = CLS_ASCII
-    end
-  end
+  lexer.fill_cls(cls, delim_first, quote_byte, false)
 
   local delim_ffi = ffi.new("uint8_t[?]", delim_len)
   ffi.copy(delim_ffi, delimiter, delim_len)
-
-  local raw_comments = opts.comments or {}
-  local comment_prefixes = {}
-  local comment_ptrs = {}
-  local comment_lens = {}
-  local comment_firsts = {}
-  local has_empty_comment = false
-  for i = 1, #raw_comments do
-    local prefix = raw_comments[i]
-    comment_prefixes[i] = prefix
-    comment_lens[i] = #prefix
-    if #prefix == 0 then
-      has_empty_comment = true
-      comment_firsts[i] = -1
-    else
-      comment_firsts[i] = prefix:byte(1)
-      comment_ptrs[i] = cast(u8ptr_t, prefix)
-    end
-  end
 
   local delim_has_nul = delimiter:find("\0", 1, true) ~= nil
   return setmetatable({
@@ -221,13 +183,7 @@ function Parser.new(input, opts, quote_char, delimiter)
     _delim_len = delim_len,
     _delim_ffi = delim_ffi,
     _cls = cls,
-    _comment_lines = opts.comment_lines,
-    _comment_prefixes = comment_prefixes,
-    _comment_ptrs = comment_ptrs,
-    _comment_lens = comment_lens,
-    _comment_firsts = comment_firsts,
-    _ncomments = #comment_prefixes,
-    _has_empty_comment = has_empty_comment,
+    _comments = lexer.compile_comments(opts),
     _max_lookahead = opts.max_lookahead,
     _seg_cap = 64,
     _segs = seg_t(64),
@@ -238,7 +194,7 @@ function Parser.new(input, opts, quote_char, delimiter)
   }, Parser)
 end
 
---- Return immutable dialect/buffer metadata needed by the parallel parser, or `nil` if
+--- Return cached dialect/buffer metadata needed by the parallel parser, or `nil` if
 --- this parser's dialect cannot be handled by the parallel single-byte worker path.
 ---@return CsvView.Parser.ParallelConfig?
 function Parser:parallel_config()
@@ -246,13 +202,13 @@ function Parser:parallel_config()
   if cached ~= nil then
     return cached or nil
   end
-  if
-    self._delim_len ~= 1
-    or self._quote_byte == 0
-    or self._delim_first == 0
-    or not self.reader.bufnr
-    or self._has_empty_comment
-  then
+  if self._delim_len ~= 1 or self._quote_byte == 0 or self._delim_first == 0 or not self.reader.bufnr then
+    self._parallel_cfg = false
+    return nil
+  end
+  -- The parser retains the packed bytes for as long as workers can read them.
+  local comment_buf, num_comments = lexer.pack_comment_prefixes(self._comments.prefixes)
+  if num_comments < 0 then
     self._parallel_cfg = false
     return nil
   end
@@ -262,8 +218,9 @@ function Parser:parallel_config()
     delim_byte = self._delim_first,
     quote_byte = self._quote_byte,
     max_lookahead = self._max_lookahead,
-    comment_lines = self._comment_lines or 0,
-    comment_prefixes = self._comment_prefixes,
+    comment_lines = self._comments.lines,
+    comment_buf = comment_buf,
+    num_comments = num_comments,
     expected_ncols = 0,
     prewarmed_width_gen = -1,
   }
@@ -313,46 +270,6 @@ function Parser:_ensure_ml_widths(need)
     self._ml_widths_cap = cap
   end
   return self._ml_widths
-end
-
-function Parser:is_comment_ptr(lnum, line_ptr, line_len)
-  local comment_lines = self._comment_lines
-  if comment_lines and lnum <= comment_lines then
-    return true
-  end
-  local num_comments = self._ncomments
-  if num_comments == 0 then
-    return false
-  end
-  if self._has_empty_comment then
-    return true
-  end
-  if line_len == 0 then
-    return false
-  end
-  local first_byte = line_ptr[0]
-  local firsts = self._comment_firsts
-  local lens = self._comment_lens
-  local ptrs = self._comment_ptrs
-  for idx = 1, num_comments do
-    if first_byte == firsts[idx] then
-      local prefix_len = lens[idx]
-      if line_len >= prefix_len then
-        local matched = true
-        local prefix_ptr = ptrs[idx]
-        for j = 1, prefix_len - 1 do
-          if line_ptr[j] ~= prefix_ptr[j] then
-            matched = false
-            break
-          end
-        end
-        if matched then
-          return true
-        end
-      end
-    end
-  end
-  return false
 end
 
 local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
@@ -449,7 +366,7 @@ function Parser:scan_record(lnum, total_lines, store, buf_ptr, on_open_quote_eof
     return lnum
   end
 
-  if self:is_comment_ptr(lnum, line_ptr, line_len) then
+  if lexer.is_comment(self._comments, lnum, line_ptr, line_len) then
     store:commit_structure(lnum, COMMENT, 0, 0, false, 0)
     return lnum
   end
@@ -629,7 +546,7 @@ function Parser:sample_record(lnum, total_lines, buf_ptr, fields)
       return 0, lnum, false
     end
     if not continuation then
-      local comment = self:is_comment_ptr(lnum, ptr, len)
+      local comment = lexer.is_comment(self._comments, lnum, ptr, len)
       if comment or len == 0 then
         return 0, lnum, comment
       end

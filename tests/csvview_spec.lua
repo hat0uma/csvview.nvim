@@ -118,6 +118,25 @@ describe("csvview", function()
       return bufnr
     end
 
+    it("rejects an empty prefix during setup without replacing the current settings", function()
+      local previous = config.options
+      assert.has_error(function()
+        csvview.setup({ parser = { comments = { "#", "" } } })
+      end, "csvview: parser.comments[2] must be a non-empty string")
+      assert.equals(previous, config.options)
+    end)
+
+    it("allows an empty comment list and keeps the view on invalid reconfiguration", function()
+      local bufnr = enabled_buf({ parser = { comments = {} } })
+      local view = assert(require("csvview.view").get(bufnr))
+      assert.same({}, view.opts.parser.comments)
+      assert.has_error(function()
+        csvview.enable(bufnr, { parser = { comments = { "" } } })
+      end, "csvview: parser.comments[1] must be a non-empty string")
+      assert.equals(view, require("csvview.view").get(bufnr))
+      csvview.disable(bufnr)
+    end)
+
     it("should apply view options to the attached view", function()
       local bufnr = enabled_buf({ view = { display_mode = "highlight" } })
       csvview.enable(bufnr, { view = { display_mode = "border" } })

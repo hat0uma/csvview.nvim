@@ -1,6 +1,6 @@
 --- Boundary reconciliation and slow-row folding for speculative parallel CSV scanning.
 ---
---- Pairs with `csvview.parser.oracle` (entry speculation) and `csvview.parser.worker` (parallel body):
+--- Pairs with `csvview.parser.boundary_predictor` (entry speculation) and `csvview.parser.worker` (parallel body):
 --- validates each block's speculated starting quote state in file order, stitches cross-block
 --- multiline records, repairs mis-speculated or forced-repair blocks via the exact `Parser`,
 --- and folds display widths for rows deferred by workers (`slow_rows`).
@@ -10,7 +10,7 @@ local Store = require("csvview.store")
 local CAP = Store.CAP
 local ML_CONT = Store.ML_CONT
 
----@class CsvView.ScanReconciler.State
+---@class CsvView.BoundaryReconciler.State
 ---@field spec_inq table<integer, integer> 0-based block_idx -> speculated start quote state (0 or 1)
 ---@field end_inq table<integer, integer> 0-based block_idx -> ending quote state (0 or 1)
 ---@field prefix_rows table<integer, integer> 0-based block_idx -> leading lines belonging to an open quote
@@ -21,7 +21,7 @@ local ML_CONT = Store.ML_CONT
 local M = {}
 
 --- Create an empty reconciliation state table for one parallel slice.
----@return CsvView.ScanReconciler.State
+---@return CsvView.BoundaryReconciler.State
 function M.new_state()
   return {
     spec_inq = {},
@@ -83,7 +83,7 @@ end
 ---@param nrows integer number of rows in the slice
 ---@param num_blocks integer number of Store blocks covered by the slice
 ---@param total_lines integer total line count of the buffer
----@param state CsvView.ScanReconciler.State
+---@param state CsvView.BoundaryReconciler.State
 ---@return integer scanned_lines
 ---@return boolean mostly_missed
 function M.reconcile(parser, store, buf_ptr, first_block_idx, start_lnum, nrows, num_blocks, total_lines, state)

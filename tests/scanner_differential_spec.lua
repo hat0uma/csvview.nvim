@@ -389,9 +389,9 @@ describe("differential parser verification", function()
     }, "3+ block spanning multiline")
   end)
 
-  it("matches in-memory input under consecutive Oracle mis-speculations across many blocks", function()
+  it("matches in-memory input under consecutive boundary prediction misses across many blocks", function()
     -- 10 blocks (10,240 lines): keep a multiline quote open across nearly every block boundary
-    -- with continuation lines that resemble normal 3-column CSV rows so Oracle mis-speculates.
+    -- with continuation lines that resemble normal 3-column CSV rows so the predictor guesses the wrong quote state.
     local lines = { "a,b,c" }
     for i = 2, 10240 do
       lines[i] = string.format("x%d,y%d,z%d", i, i, i)
@@ -407,7 +407,7 @@ describe("differential parser verification", function()
     end
     verify_all_engines(lines, {
       parser = { delimiter = ",", quote_char = '"', max_lookahead = 30 },
-    }, "consecutive Oracle mis-speculations")
+    }, "consecutive boundary prediction misses")
   end)
 
   it("matches in-memory input when force_repair (embedded NUL) mixes with cross-block multiline", function()
