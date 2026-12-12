@@ -5,7 +5,6 @@ local config = require("csvview.config")
 local csvview = require("csvview")
 local scheduler = require("csvview.scheduler")
 local snapshot = require("tests.metrics_snapshot")
-local util = require("csvview.util")
 local views = require("csvview.view")
 
 describe("incremental metrics", function()
@@ -48,13 +47,7 @@ describe("incremental metrics", function()
       return not view:is_locked()
     end))
     local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-    local parser = Parser:new_with_source(
-      string.byte('"'),
-      ",",
-      util.create_is_comment(opts),
-      opts.parser.max_lookahead,
-      Parser.LinesSource:new(lines)
-    )
+    local parser = Parser.new(lines, opts.parser, '"', ",")
     local fresh = Metrics:new(buf, opts, parser)
     local parsed = false
     fresh:compute_buffer(function(err)
@@ -194,7 +187,7 @@ describe("incremental metrics", function()
   it("reports one set of changed intervals to all pending callbacks", function()
     one_step_per_slice()
     api.nvim_buf_set_lines(buf, 0, -1, false, numbered_lines())
-    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
+    local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
     metrics:compute_buffer()
     metrics:flush()
     local flags
@@ -223,7 +216,7 @@ describe("incremental metrics", function()
   it("rebuilds from the current buffer size when a reload replaces pending work", function()
     one_step_per_slice()
     api.nvim_buf_set_lines(buf, 0, -1, false, numbered_lines())
-    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
+    local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
     local completed = 0
     local function done(err)
       assert.is_nil(err)
@@ -242,9 +235,7 @@ describe("incremental metrics", function()
 
   it("keeps parser field bounds across the 16-bit offset limit", function()
     local line = ("x"):rep(65535) .. "|||7" .. ("|||"):rep(300)
-    local parser = Parser:new_with_source(string.byte('"'), "|||", function()
-      return false
-    end, 3, Parser.LinesSource:new({ line }))
+    local parser = Parser.new({ line }, { max_lookahead = 3 }, '"', "|||")
     local metrics = Metrics:new(buf, opts, parser)
     metrics:compute_buffer()
     metrics:flush()

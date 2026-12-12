@@ -1,7 +1,6 @@
 local Store = require("csvview.store")
 local buf_reader = require("csvview.buf_reader")
 local ffi = require("ffi")
-local util = require("csvview.util")
 local width_mod = require("csvview.width")
 
 local COMMENT, SINGLE, ML_START, ML_CONT = Store.COMMENT, Store.SINGLE, Store.ML_START, Store.ML_CONT
@@ -11,13 +10,11 @@ local reset_block_bmax = Store.reset_block_bmax
 local cast = ffi.cast
 local u8ptr_t = ffi.typeof("const uint8_t *")
 
--- Byte classification values for `Scanner._cls`.
+-- Byte classification values for `Parser._cls`.
 local CLS_ASCII = 0 -- printable ASCII (not delimiter or quote)
 local CLS_DELIM = 1 -- first byte of delimiter
 local CLS_QUOTE = 2 -- quote byte (higher priority than delimiter)
 local CLS_WIDE = 3 -- control byte (< 0x20) or non-ASCII (>= 0x7F)
-
-local M = {}
 
 local seg_t = ffi.typeof([[
   struct {
@@ -136,28 +133,23 @@ local function is_number_ptr(p, offset, endpos)
   return true
 end
 
----@class CsvView.Scanner.ParallelConfig
+---@class CsvView.Parser.ParallelConfig
 ---@field bufnr integer
 ---@field delim_byte integer
 ---@field quote_byte integer
 ---@field max_lookahead integer
 ---@field comment_lines integer
 ---@field comment_prefixes string[]
----@field is_buffer_source boolean
 ---@field expected_ncols integer
 ---@field prewarmed_width_gen integer
 
----@class CsvView.Scanner
----@field _bufnr integer
----@field _source table
----@field _is_buffer_source boolean
----@field _allow_memline boolean
+---@class CsvView.Parser
+---@field reader CsvView.BufferReader
 ---@field _quote_byte integer
 ---@field _delim_first integer
 ---@field _delim_len integer
 ---@field _delim_ffi ffi.cdata*
 ---@field _cls ffi.cdata*
----@field _custom_is_comment? fun(lnum: integer, line: string): boolean
 ---@field _comment_lines? integer
 ---@field _comment_prefixes string[]
 ---@field _comment_ptrs ffi.cdata*[]
@@ -166,23 +158,22 @@ end
 ---@field _ncomments integer
 ---@field _has_empty_comment boolean
 ---@field _max_lookahead integer
----@field _parallel_cfg? CsvView.Scanner.ParallelConfig|false
+---@field _parallel_cfg? CsvView.Parser.ParallelConfig|false
 ---@field _seg_cap integer
 ---@field _segs ffi.cdata*
 ---@field _ml_widths ffi.cdata*
 ---@field _ml_widths_cap integer
 ---@field _ml_counts integer[]
-local Scanner = {}
-Scanner.__index = Scanner
+local Parser = {}
+Parser.__index = Parser
 
---- Build a reusable scanner configured for a parser's dialect and options.
----@param opts CsvView.InternalOptions
----@param parser CsvView.Parser
----@param bufnr integer
----@return CsvView.Scanner
-function M.new(opts, parser, bufnr)
-  local quote_byte = parser._quote_char
-  local delimiter = parser._delim_str
+---@param input integer|string[] Buffer number or sample lines
+---@param opts CsvView.Options.Parser
+---@param quote_char string
+---@param delimiter string
+---@return CsvView.Parser
+function Parser.new(input, opts, quote_char, delimiter)
+  local quote_byte = quote_char:byte()
   local delim_len = #delimiter
   local delim_first = delimiter:byte()
 
@@ -203,8 +194,7 @@ function M.new(opts, parser, bufnr)
   local delim_ffi = ffi.new("uint8_t[?]", delim_len)
   ffi.copy(delim_ffi, delimiter, delim_len)
 
-  local standard_comment = parser._is_comment_line == util.create_is_comment(opts)
-  local raw_comments = standard_comment and (opts.parser.comments or {}) or {}
+  local raw_comments = opts.comments or {}
   local comment_prefixes = {}
   local comment_ptrs = {}
   local comment_lens = {}
@@ -224,40 +214,34 @@ function M.new(opts, parser, bufnr)
   end
 
   local delim_has_nul = delimiter:find("\0", 1, true) ~= nil
-  local is_buffer_source = getmetatable(parser._source) == require("csvview.parser").BufferSource
-
   return setmetatable({
-    _bufnr = bufnr,
-    _source = parser._source,
-    _is_buffer_source = is_buffer_source,
-    _allow_memline = is_buffer_source and not delim_has_nul,
+    reader = buf_reader.new(input, not delim_has_nul),
     _quote_byte = quote_byte,
     _delim_first = delim_first,
     _delim_len = delim_len,
     _delim_ffi = delim_ffi,
     _cls = cls,
-    _custom_is_comment = not standard_comment and parser._is_comment_line or nil,
-    _comment_lines = standard_comment and opts.parser.comment_lines or nil,
+    _comment_lines = opts.comment_lines,
     _comment_prefixes = comment_prefixes,
     _comment_ptrs = comment_ptrs,
     _comment_lens = comment_lens,
     _comment_firsts = comment_firsts,
     _ncomments = #comment_prefixes,
     _has_empty_comment = has_empty_comment,
-    _max_lookahead = opts.parser.max_lookahead,
+    _max_lookahead = opts.max_lookahead,
     _seg_cap = 64,
     _segs = seg_t(64),
     _ml_widths = ffi.new("uint32_t[?]", 256),
     _ml_widths_cap = 256,
     _ml_counts = {},
     _parallel_cfg = nil,
-  }, Scanner)
+  }, Parser)
 end
 
---- Return immutable dialect/buffer metadata needed by the parallel scanner, or `nil` if
---- this scanner's dialect cannot be handled by the parallel single-byte worker path.
----@return CsvView.Scanner.ParallelConfig?
-function Scanner:parallel_config()
+--- Return immutable dialect/buffer metadata needed by the parallel parser, or `nil` if
+--- this parser's dialect cannot be handled by the parallel single-byte worker path.
+---@return CsvView.Parser.ParallelConfig?
+function Parser:parallel_config()
   local cached = self._parallel_cfg
   if cached ~= nil then
     return cached or nil
@@ -266,21 +250,20 @@ function Scanner:parallel_config()
     self._delim_len ~= 1
     or self._quote_byte == 0
     or self._delim_first == 0
-    or self._custom_is_comment
+    or not self.reader.bufnr
     or self._has_empty_comment
   then
     self._parallel_cfg = false
     return nil
   end
-  ---@type CsvView.Scanner.ParallelConfig
+  ---@type CsvView.Parser.ParallelConfig
   local cfg = {
-    bufnr = self._bufnr,
+    bufnr = self.reader.bufnr,
     delim_byte = self._delim_first,
     quote_byte = self._quote_byte,
     max_lookahead = self._max_lookahead,
     comment_lines = self._comment_lines or 0,
     comment_prefixes = self._comment_prefixes,
-    is_buffer_source = self._is_buffer_source,
     expected_ncols = 0,
     prewarmed_width_gen = -1,
   }
@@ -288,15 +271,15 @@ function Scanner:parallel_config()
   return cfg
 end
 
---- Scan one physical line's exact display widths into the scanner's scratch buffer.
+--- Scan one physical line's exact display widths into the parser's scratch buffer.
 --- Returns `(widths, field_count)`, or `(nil, 0)` if the line cannot be read.
 ---@param lnum integer 1-based line number
 ---@param in_quote boolean Whether the line starts inside a quoted multiline field
 ---@param buf_ptr ffi.cdata*?
 ---@return ffi.cdata*? widths
 ---@return integer field_count
-function Scanner:scan_line_widths(lnum, in_quote, buf_ptr)
-  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+function Parser:scan_line_widths(lnum, in_quote, buf_ptr)
+  local line_ptr, line_len, from_memline = self.reader:line_ptr(lnum, buf_ptr)
   if line_ptr == nil then
     return nil, 0
   end
@@ -304,7 +287,7 @@ function Scanner:scan_line_widths(lnum, in_quote, buf_ptr)
   return self._ml_widths, field_count
 end
 
-function Scanner:_ensure_segs(need)
+function Parser:_ensure_segs(need)
   if need > self._seg_cap then
     local cap = self._seg_cap
     while need > cap do
@@ -318,7 +301,7 @@ function Scanner:_ensure_segs(need)
   return self._segs
 end
 
-function Scanner:_ensure_ml_widths(need)
+function Parser:_ensure_ml_widths(need)
   if need > self._ml_widths_cap then
     local cap = self._ml_widths_cap
     while need > cap do
@@ -332,11 +315,7 @@ function Scanner:_ensure_ml_widths(need)
   return self._ml_widths
 end
 
-function Scanner:is_comment_ptr(lnum, line_ptr, line_len)
-  local custom = self._custom_is_comment
-  if custom then
-    return custom(lnum, ffi.string(line_ptr, line_len))
-  end
+function Parser:is_comment_ptr(lnum, line_ptr, line_len)
   local comment_lines = self._comment_lines
   if comment_lines and lnum <= comment_lines then
     return true
@@ -376,21 +355,6 @@ function Scanner:is_comment_ptr(lnum, line_ptr, line_len)
   return false
 end
 
---- Fetch line as (const uint8_t* ptr, len, from_memline) or (nil, 0, false) on EOF.
----@param lnum integer
----@param buf_ptr ffi.cdata*?
-function Scanner:_get_line_ptr(lnum, buf_ptr)
-  if buf_ptr ~= nil then
-    local line_ptr, line_len = buf_reader.get_line(buf_ptr, lnum)
-    return line_ptr, line_len, true
-  end
-  local line = self._source:get_line(lnum)
-  if not line then
-    return nil, 0, false
-  end
-  return cast(u8ptr_t, line), #line, false
-end
-
 local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
   if pos + delim_len > line_len then
     return false
@@ -403,9 +367,10 @@ local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
   return true
 end
 
--- One quote/delimiter state machine for metrics and on-demand rendering.
--- A nil widths_offset selects segments, otherwise append to the record's width buffer.
-function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, widths_offset)
+-- One quote/delimiter state machine for metrics, rendering and dialect samples.
+-- A numeric widths_offset appends widths to the record buffer. Otherwise
+-- collect segments, skipping layout work for dialect samples.
+function Parser:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, widths_offset, offsets_only)
   local cls, quote_byte = self._cls, self._quote_byte
   local delim_len, delim_ffi = self._delim_len, self._delim_ffi
   local field_start = 0
@@ -423,7 +388,10 @@ function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, 
         and (delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len))
       )
     then
-      local width = wide and field_width_ptr(line_ptr, field_start, i, from_memline) or (i - field_start)
+      local width = i - field_start
+      if wide and not offsets_only then
+        width = field_width_ptr(line_ptr, field_start, i, from_memline)
+      end
       if widths_offset ~= nil then
         local idx = widths_offset + count
         if idx >= self._ml_widths_cap then
@@ -435,10 +403,17 @@ function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, 
           self:_ensure_segs(count + 1)
         end
         local seg = self._segs[count]
-        seg.offset, seg.end_offset, seg.display_width = field_start, i, width
-        seg.is_number = (i > field_start and line_ptr[field_start] <= 0x39 and is_number_ptr(line_ptr, field_start, i))
-            and 1
-          or 0
+        seg.offset, seg.end_offset = field_start, i
+        if not offsets_only then
+          seg.display_width = width
+          seg.is_number = (
+            i > field_start
+            and line_ptr[field_start] <= 0x39
+            and is_number_ptr(line_ptr, field_start, i)
+          )
+              and 1
+            or 0
+        end
       end
       count = count + 1
       if not class then
@@ -468,8 +443,8 @@ end
 ---@param buf_ptr ffi.cdata*?
 ---@param on_open_quote_eof? fun(first: integer, last: integer, terminated: boolean)
 ---@return integer end_lnum
-function Scanner:scan_record(lnum, total_lines, store, buf_ptr, on_open_quote_eof)
-  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+function Parser:scan_record(lnum, total_lines, store, buf_ptr, on_open_quote_eof)
+  local line_ptr, line_len, from_memline = self.reader:line_ptr(lnum, buf_ptr)
   if line_ptr == nil then
     return lnum
   end
@@ -505,7 +480,7 @@ function Scanner:scan_record(lnum, total_lines, store, buf_ptr, on_open_quote_eo
       break
     end
     current_lnum = current_lnum + 1
-    local next_ptr, next_len, next_from_memline = self:_get_line_ptr(current_lnum, buf_ptr)
+    local next_ptr, next_len, next_from_memline = self.reader:line_ptr(current_lnum, buf_ptr)
     if next_ptr == nil then
       terminated = false
       break
@@ -549,7 +524,7 @@ end
 ---@param block table
 ---@param start_lnum integer 1-based first line number of this block
 ---@param buf_ptr ffi.cdata*?
-function Scanner:rescan_block_max(block, start_lnum, buf_ptr)
+function Parser:rescan_block_max(block, start_lnum, buf_ptr)
   reset_block_bmax(block)
   local block_rows = block.n
   if block_rows == 0 or block.all_placeholder then
@@ -557,7 +532,7 @@ function Scanner:rescan_block_max(block, start_lnum, buf_ptr)
   end
   if block.uniform_nf ~= nil then
     for slot = 0, block_rows - 1 do
-      local line_ptr, line_len, from_memline = self:_get_line_ptr(start_lnum + slot, buf_ptr)
+      local line_ptr, line_len, from_memline = self.reader:line_ptr(start_lnum + slot, buf_ptr)
       if line_ptr ~= nil and line_len > 0 then
         local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
         fold_widths(block, slot, 0, self._ml_widths, 0, field_count)
@@ -571,7 +546,7 @@ function Scanner:rescan_block_max(block, start_lnum, buf_ptr)
     local line = lines[slot]
     local kind = line.kind
     if kind ~= COMMENT and line.nf > 0 and line.flags ~= Store.PLACEHOLDER then
-      local line_ptr, line_len, from_memline = self:_get_line_ptr(start_lnum + slot, buf_ptr)
+      local line_ptr, line_len, from_memline = self.reader:line_ptr(start_lnum + slot, buf_ptr)
       if line_ptr ~= nil then
         local field_count = self:_scan_line_collect(line_ptr, line_len, from_memline, kind == ML_CONT, 0)
         fold_widths(block, slot, line.skipped, self._ml_widths, 0, field_count)
@@ -586,11 +561,11 @@ end
 ---@param buf_ptr ffi.cdata*?
 ---@return ffi.cdata* segs
 ---@return integer field_count
-function Scanner:parse_line_segments(lnum, kind, buf_ptr)
+function Parser:parse_line_segments(lnum, kind, buf_ptr)
   if kind == COMMENT then
     return self._segs, 0
   end
-  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+  local line_ptr, line_len, from_memline = self.reader:line_ptr(lnum, buf_ptr)
   if line_ptr == nil then
     return self._segs, 0
   end
@@ -607,8 +582,8 @@ end
 ---@param lnum integer
 ---@param buf_ptr ffi.cdata*?
 ---@return integer[]
-function Scanner:scan_single_widths(lnum, buf_ptr)
-  local line_ptr, line_len, from_memline = self:_get_line_ptr(lnum, buf_ptr)
+function Parser:scan_single_widths(lnum, buf_ptr)
+  local line_ptr, line_len, from_memline = self.reader:line_ptr(lnum, buf_ptr)
   local out = {}
   if line_ptr == nil or line_len == 0 then
     return out
@@ -621,4 +596,75 @@ function Scanner:scan_single_widths(lnum, buf_ptr)
   return out
 end
 
-return M
+---@class CsvView.Parser.FieldInfo
+---@field start_pos integer 1-based byte position in the first physical line of the field
+---@field text string|string[] Physical fragments for multiline fields, otherwise a string
+
+local function append_field(fields, col, ptr, seg)
+  local text = ffi.string(ptr + seg.offset, seg.end_offset - seg.offset)
+  local field = fields[col]
+  if not field then
+    fields[col] = { start_pos = seg.offset + 1, text = text }
+  elseif type(field.text) == "table" then
+    table.insert(field.text, text)
+  else
+    field.text = { field.text, text }
+  end
+end
+
+--- Read a logical record without measuring widths. Only header detection needs field text.
+---@param lnum integer
+---@param total_lines integer
+---@param buf_ptr? ffi.cdata*
+---@param fields? CsvView.Parser.FieldInfo[]
+---@return integer count
+---@return integer last
+---@return boolean is_comment
+function Parser:sample_record(lnum, total_lines, buf_ptr, fields)
+  local limit = math.min(lnum + self._max_lookahead, total_lines)
+  local skipped, continuation = 0, false
+  while true do
+    local ptr, len, from_memline = self.reader:line_ptr(lnum, buf_ptr)
+    if not ptr then
+      return 0, lnum, false
+    end
+    if not continuation then
+      local comment = self:is_comment_ptr(lnum, ptr, len)
+      if comment or len == 0 then
+        return 0, lnum, comment
+      end
+    end
+    local count, open = self:_scan_line_collect(ptr, len, from_memline, continuation, nil, true)
+    if fields then
+      for i = 1, count do
+        append_field(fields, skipped + i, ptr, self._segs[i - 1])
+      end
+    end
+    if not open or lnum >= limit then
+      return skipped + count, lnum, false
+    end
+    skipped = skipped + count - 1
+    continuation = true
+    lnum = lnum + 1
+  end
+end
+
+--- Extract field text for header detection from public API strings, preserving embedded NUL.
+function Parser:parse_line(lnum)
+  local fields = {}
+  local _, last, comment = self:sample_record(lnum, self.reader:line_count(), nil, fields)
+  return comment, fields, last
+end
+
+--- Infer the typical logical column count from the first non-comment, non-empty record.
+function Parser:infer_expected_ncols(buf_ptr, total_lines)
+  for lnum = 1, math.min(64, total_lines) do
+    local count = self:sample_record(lnum, total_lines, buf_ptr)
+    if count > 0 then
+      return count
+    end
+  end
+  return 0
+end
+
+return Parser

@@ -9,7 +9,7 @@ local bor, lshift = bit.bor, bit.lshift
 ---@class CsvView.ScanOracle
 local M = {}
 
--- Byte classification table values (`uint8_t[256]`) shared between oracle and scanner.
+-- Byte classification table values (`uint8_t[256]`) shared between oracle and parser.
 M.CLS_ASCII = 0 -- printable ASCII (not delimiter, quote, or NUL)
 M.CLS_DELIM = 1 -- single-byte field delimiter
 M.CLS_QUOTE = 2 -- quote byte (higher priority than delimiter when equal)

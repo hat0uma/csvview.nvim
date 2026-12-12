@@ -1,5 +1,5 @@
-local ScanReconciler = require("csvview.scan_reconciler")
-local ScanWorker = require("csvview.scan_worker")
+local ScanReconciler = require("csvview.parser.reconciler")
+local ScanWorker = require("csvview.parser.worker")
 local Store = require("csvview.store")
 local WorkerPool = require("csvview.worker_pool")
 local buf_reader = require("csvview.buf_reader")
@@ -16,8 +16,6 @@ local INITIAL_BMAX_CAP = 64
 
 -- Keep a strong module reference so LuaJIT GC cannot collect the shared width table while workers exist.
 local width_table_ref = width_mod.table
-local ml_get_buf = buf_reader.get_fn
-local ml_get_buf_len = buf_reader.len_fn
 
 -- Declare each C symbol independently so an existing declaration from another plugin
 -- cannot abort unrelated declarations.
@@ -169,7 +167,7 @@ local function pack_comment_prefixes(prefixes)
   local total_bytes = 0
   for idx = 1, num_comments do
     if #prefixes[idx] > 0xFFFF then
-      -- Length field in the packed buffer is uint16_t; fall back to exact sequential Scanner.
+      -- Length field in the packed buffer is uint16_t; fall back to exact sequential Parser.
       return nil, -1
     end
     total_bytes = total_bytes + 2 + #prefixes[idx]
@@ -192,60 +190,22 @@ local function pack_comment_prefixes(prefixes)
   return buf, num_comments
 end
 
---- Infer the typical logical column count from the first non-comment, non-empty record.
----@param scanner CsvView.Scanner
----@param cfg CsvView.Scanner.ParallelConfig
----@param buf_ptr ffi.cdata*?
----@param total_lines integer
----@return integer
-local function infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
-  local limit = math.min(64, total_lines)
-  local lnum = 1
-  while lnum <= limit do
-    local line_ptr, line_len, from_memline = scanner:_get_line_ptr(lnum, buf_ptr)
-    if line_ptr == nil then
-      return 0
-    end
-    if line_len > 0 and not scanner:is_comment_ptr(lnum, line_ptr, line_len) then
-      local field_count, in_quote = scanner:_scan_line_collect(line_ptr, line_len, from_memline, false, 0)
-      local total_cols = field_count
-      local depth = 0
-      local max_lookahead = cfg.max_lookahead
-      while in_quote and depth < max_lookahead and lnum < total_lines do
-        lnum = lnum + 1
-        depth = depth + 1
-        local next_ptr, next_len, next_from_memline = scanner:_get_line_ptr(lnum, buf_ptr)
-        if next_ptr == nil then
-          break
-        end
-        local cont_fields, still_in_quote = scanner:_scan_line_collect(next_ptr, next_len, next_from_memline, true, 0)
-        total_cols = total_cols + (cont_fields > 1 and (cont_fields - 1) or 0)
-        in_quote = still_in_quote
-      end
-      return total_cols
-    end
-    lnum = lnum + 1
-  end
-  return 0
-end
-
 --- Pre-warm the BMP width table on up to 256 lines starting at `start_lnum`.
----@param cfg CsvView.Scanner.ParallelConfig
+---@param cfg CsvView.Parser.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
 ---@param start_lnum integer
 ---@param nrows integer
 local function prewarm_slice_widths(cfg, buf_ptr, start_lnum, nrows)
   local prewarm_rows = math.min(256, nrows)
-  if buf_ptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
+  if buf_ptr ~= nil then
     for row = 0, prewarm_rows - 1 do
-      local line_ptr = ml_get_buf(buf_ptr, start_lnum + row)
-      local line_len = ml_get_buf_len(buf_ptr, start_lnum + row)
+      local line_ptr, line_len = buf_reader.get_line(buf_ptr, start_lnum + row)
       if line_ptr ~= nil and line_len > 0 then
         width_mod.prewarm_ptr(line_ptr, line_len)
       end
     end
   else
-    local pre_lines = vim.api.nvim_buf_get_lines(cfg.bufnr, start_lnum - 1, start_lnum - 1 + prewarm_rows, false)
+    local pre_lines = buf_reader.get_lines(cfg.bufnr, start_lnum, prewarm_rows)
     for row = 1, #pre_lines do
       local line_str = pre_lines[row]
       if #line_str > 0 then
@@ -259,7 +219,7 @@ end
 --- Pack one block of up to `Store.CAP` lines into `slot`'s shared line buffer and populate job inputs.
 --- Returns `false` if the block could not be packed (OOM or embedded NUL in Lua string) and must be repaired.
 ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
----@param cfg CsvView.Scanner.ParallelConfig
+---@param cfg CsvView.Parser.ParallelConfig
 ---@param buf_ptr ffi.cdata*?
 ---@param start_lnum integer
 ---@param nrows integer
@@ -289,11 +249,10 @@ local function prepare_block_job(
   local cap = slot_buf.cap
   local used = 0
 
-  if buf_ptr ~= nil and ml_get_buf ~= nil and ml_get_buf_len ~= nil then
+  if buf_ptr ~= nil then
     for row = 0, block_rows - 1 do
       local lnum = block_start + row
-      local line_ptr = ml_get_buf(buf_ptr, lnum)
-      local line_len = ml_get_buf_len(buf_ptr, lnum)
+      local line_ptr, line_len = buf_reader.get_line(buf_ptr, lnum)
       if line_ptr == nil or line_len < 0 then
         return false
       end
@@ -310,12 +269,12 @@ local function prepare_block_job(
       used = need
     end
   else
-    local chunk = vim.api.nvim_buf_get_lines(cfg.bufnr, block_start - 1, block_start - 1 + block_rows, false)
+    local chunk = buf_reader.get_lines(cfg.bufnr, block_start, block_rows)
     for row = 1, block_rows do
       local line_str = chunk[row] or ""
       local line_len = #line_str
       if line_len > 0 and C.memchr(line_str, 0, line_len) ~= nil then
-        -- Embedded NUL in Lua string cannot use NUL-sentinel worker; repair block via exact Scanner.
+        -- Embedded NUL in Lua string cannot use NUL-sentinel worker; repair block via exact Parser.
         return false
       end
       local need = used + line_len + 1
@@ -400,7 +359,7 @@ end
 --- Scan a block-aligned range `[start_lnum, start_lnum + nrows - 1]` in parallel using `WorkerPool`
 --- and `ScanWorker`, committing results into `store` and reconciling boundaries via `ScanReconciler`.
 --- Returns `(scanned_lines, mostly_missed)`, or `nil` if parallel scan is disabled/unsupported.
----@param scanner CsvView.Scanner
+---@param parser CsvView.Parser
 ---@param store CsvView.Store
 ---@param buf_ptr ffi.cdata*?
 ---@param start_lnum integer 1-based, must satisfy `(start_lnum - 1) % Store.CAP == 0`
@@ -410,15 +369,15 @@ end
 ---@param budget_ns number? Optional time budget in nanoseconds; stops submitting new blocks once exceeded
 ---@return integer? scanned_lines
 ---@return boolean? mostly_missed
-function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, workers, budget_ns)
+function M.scan_range(parser, store, buf_ptr, start_lnum, nrows, total_lines, workers, budget_ns)
   if not M.available or nrows <= 0 or not store:is_uniform() then
     return nil
   end
   if (start_lnum - 1) % CAP ~= 0 then
     return nil
   end
-  local cfg = scanner:parallel_config()
-  if not cfg or (buf_ptr == nil and not cfg.is_buffer_source) then
+  local cfg = parser:parallel_config()
+  if not cfg then
     return nil
   end
 
@@ -443,7 +402,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
 
   if start_lnum == 1 then
     prewarm_slice_widths(cfg, buf_ptr, 1, nrows)
-    cfg.expected_ncols = infer_expected_ncols(scanner, cfg, buf_ptr, total_lines)
+    cfg.expected_ncols = parser:infer_expected_ncols(buf_ptr, total_lines)
   elseif cfg.prewarmed_width_gen ~= width_mod.generation() then
     -- Another buffer or option change reset the shared width cache between slices; re-warm.
     prewarm_slice_widths(cfg, buf_ptr, start_lnum, nrows)
@@ -540,7 +499,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
 
   local dispatched_rows = math.min(nrows, dispatched_blocks * CAP)
   return ScanReconciler.reconcile(
-    scanner,
+    parser,
     store,
     buf_ptr,
     first_block_idx,

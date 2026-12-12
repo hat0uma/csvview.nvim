@@ -571,13 +571,23 @@ local cases = {
 describe("CsvViewParser", function()
   config.setup({ parser = { async_chunksize = 1 } })
 
+  it("counts and extracts the same fields across empty and comment-like continuations", function()
+    local lines = { "# comment", 'id||"first', "", '# last"||end', "tail" }
+    local parser = CsvViewParser.new(lines, { max_lookahead = 2, comments = { "#" } }, '"', "||")
+    assert.equals(3, parser:infer_expected_ncols(nil, #lines))
+    local comment, fields, last = parser:parse_line(2)
+    assert.is_false(comment)
+    assert.equals(4, last)
+    assert.same({ "id", { '"first', "", '# last"' }, "end" }, { fields[1].text, fields[2].text, fields[3].text })
+  end)
+
   for _, case in ipairs(cases) do
     it(case.it, function()
       local opts = config.get(case.opts)
       local bufnr = vim.api.nvim_create_buf(false, true)
       local quote_char = util.resolve_quote_char(opts)
       local delimiter = util.resolve_delimiter(bufnr, opts, quote_char)
-      local parser = CsvViewParser:new(bufnr, opts, quote_char, delimiter)
+      local parser = CsvViewParser.new(bufnr, opts.parser, quote_char, delimiter)
 
       vim.api.nvim_buf_set_lines(bufnr, 0, #case.lines, false, case.lines)
 

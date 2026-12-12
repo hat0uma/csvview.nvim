@@ -188,50 +188,6 @@ M.print_structured_error = vim.schedule_wrap(function(header, err)
   })
 end)
 
---- Create a comment detection function based on parser options.
----
---- The returned function checks if a line is a comment by:
---- 1. Line number check: If `opts.parser.comment_lines` is set, any line with
----    lnum <= comment_lines is considered a comment (useful for header rows).
---- 2. Prefix check: If the line starts with any prefix in `opts.parser.comments`,
----    it is considered a comment (e.g., "#", "//").
----
---- The function is cached per option values, so the same options always return the same function.
---- This is called for every line while parsing, and LuaJIT specializes traces to the called closure,
---- so recreating it for every parse would invalidate the compiled traces.
----
----@param opts CsvView.InternalOptions
----@return fun(lnum: integer, line: string): boolean
-function M.create_is_comment(opts)
-  local comment_lines = opts.parser.comment_lines
-  local comments = vim.deepcopy(opts.parser.comments or {})
-
-  local key = tostring(comment_lines) .. "\0" .. table.concat(comments, "\0")
-  local cached = M._is_comment_cache[key]
-  if cached then
-    return cached
-  end
-
-  local fn = function(lnum, line)
-    -- check comment section
-    if comment_lines and lnum <= comment_lines then
-      return true
-    end
-
-    for _, comment in ipairs(comments) do
-      if vim.startswith(line, comment) then
-        return true
-      end
-    end
-    return false
-  end
-  M._is_comment_cache[key] = fn
-  return fn
-end
-
----@type table<string, fun(lnum: integer, line: string): boolean>
-M._is_comment_cache = {}
-
 --- Resolve delimiter character
 ---@param bufnr integer
 ---@param opts CsvView.InternalOptions
@@ -252,13 +208,7 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
     -- If the filetype is not found, it will try to detect the delimiter using the sniffer.
     char = delim.ft[vim.bo.filetype]
     if not char then
-      char, scores = require("csvview.sniffer").buf_detect_delimiter(
-        bufnr,
-        quote_char,
-        M.create_is_comment(opts),
-        opts.parser.max_lookahead,
-        delim.fallbacks
-      )
+      char, scores = require("csvview.sniffer").buf_detect_delimiter(bufnr, quote_char, opts.parser, delim.fallbacks)
       auto = true
     end
   end
@@ -292,13 +242,7 @@ function M.resolve_header_lnum(bufnr, opts, delimiter, quote_char)
     auto = false
   elseif opts_header_lnum == true then
     -- If header_lnum is true, auto detect the header line
-    header_lnum, reason = require("csvview.sniffer").buf_detect_header(
-      bufnr,
-      delimiter,
-      quote_char,
-      M.create_is_comment(opts),
-      opts.parser.max_lookahead
-    )
+    header_lnum, reason = require("csvview.sniffer").buf_detect_header(bufnr, delimiter, quote_char, opts.parser)
     auto = true
   else
     -- If header_lnum is false or nil, do not use a header line

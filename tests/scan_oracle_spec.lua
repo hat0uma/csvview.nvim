@@ -1,4 +1,4 @@
-local ScanOracle = require("csvview.scan_oracle")
+local ScanOracle = require("csvview.parser.oracle")
 local ffi = require("ffi")
 
 local function pack_lines(lines)
@@ -22,7 +22,7 @@ local function make_cls(delim, quote)
   return cls
 end
 
-describe("scan_oracle", function()
+describe("parser.oracle", function()
   it("classifies bytes with quote taking priority over delimiter", function()
     local cls = make_cls(",", '"')
     assert.equals(ScanOracle.CLS_END, cls[0])

@@ -1,5 +1,4 @@
 local Parser = require("csvview.parser")
-local Scanner = require("csvview.scan")
 local Store = require("csvview.store")
 local config = require("csvview.config")
 local ffi = require("ffi")
@@ -12,21 +11,14 @@ end
 
 local function is_number(line, col)
   local opts = config.get()
-  local parser = Parser:new_with_source(
-    string.byte('"'),
-    ";",
-    require("csvview.util").create_is_comment(opts),
-    opts.parser.max_lookahead,
-    Parser.LinesSource:new({ line .. ";" })
-  )
-  local scanner = Scanner.new(opts, parser, 0)
-  local segments, count = scanner:parse_line_segments(1, Store.SINGLE)
+  local parser = Parser.new({ line .. ";" }, opts.parser, '"', ";")
+  local segments, count = parser:parse_line_segments(1, Store.SINGLE)
   assert(count >= (col or 1))
   return segments[(col or 1) - 1].is_number ~= 0
 end
 
 config.setup()
-describe("scanner fields", function()
+describe("parser fields", function()
   describe("display_width", function()
     local orig = {}
     before_each(function()

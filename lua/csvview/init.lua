@@ -102,7 +102,7 @@ function M.enable(bufnr, opts)
 
   -- Create a new CsvView instance
   local on_detach --- @type fun()
-  local parser = CsvViewParser:new(bufnr, opts, quote_char, delimiter)
+  local parser = CsvViewParser.new(bufnr, opts.parser, quote_char, delimiter)
   local metrics = CsvViewMetrics:new(bufnr, opts, parser)
   local view = CsvView:new(bufnr, metrics, opts, header_lnum, function() -- on detach
     on_detach()

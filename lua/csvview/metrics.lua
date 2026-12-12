@@ -1,8 +1,6 @@
-local Scanner = require("csvview.scan")
 local Store = require("csvview.store")
 local bit = require("bit")
-local buf_reader = require("csvview.buf_reader")
-local parallel_scan = require("csvview.parallel_scan")
+local parallel = require("csvview.parser.parallel")
 local scheduler = require("csvview.scheduler")
 local width_mod = require("csvview.width")
 
@@ -19,13 +17,12 @@ local Metrics = {
 Metrics.__index = Metrics
 
 function Metrics:new(bufnr, opts, parser)
-  local store = Store:new(parser:delimiter_length())
+  local store = Store:new(parser._delim_len)
   local obj = setmetatable({
     _bufnr = bufnr,
     _opts = opts,
     _parser = parser,
     _store = store,
-    _scanner = Scanner.new(opts, parser, bufnr),
     _queue = {},
     _changed = {},
     _callbacks = {},
@@ -88,13 +85,6 @@ local function snapshot_before(metrics)
   end
 end
 
-function Metrics:_get_bptr()
-  if self._scanner._allow_memline then
-    return buf_reader.get_buf_ptr(self._bufnr)
-  end
-  return nil
-end
-
 function Metrics:_wake()
   if not self._job then
     self._job = scheduler.run(self, { granularity = self._opts.parser.async_chunksize, defer = true })
@@ -106,9 +96,9 @@ function Metrics:compute_buffer(on_end)
   if self._disposed then
     return
   end
-  self._parser:invalidate_cache()
+  self._parser.reader:invalidate()
   width_mod.reset()
-  local nlines = self._parser:line_count()
+  local nlines = self._parser.reader:line_count()
   snapshot_before(self)
   self._deleted_through = nil
   self._retained_widths = nil
@@ -155,7 +145,7 @@ function Metrics:update(first, prev_last, last, on_end)
   end
   local store, queue = self._store, self._queue
   snapshot_before(self)
-  self._parser:invalidate_cache()
+  self._parser.reader:invalidate()
   self._seg_gen = self._seg_gen + 1
 
   local old_n = store.nlines
@@ -182,7 +172,7 @@ function Metrics:update(first, prev_last, last, on_end)
   end
   -- Deleting every line can report an empty replacement even though Neovim
   -- keeps one physical, empty line in the buffer.
-  if store.nlines == 0 and self._parser:line_count() == 1 then
+  if store.nlines == 0 and self._parser.reader:line_count() == 1 then
     store:insert_placeholders(1, 1)
   end
   -- The collapse line or comment boundary may fall inside an old record.
@@ -242,13 +232,13 @@ function Metrics:_check_open_quote_eof(first, last, terminated, bptr)
   if kind ~= SINGLE then
     return
   end
-  self._open_quote_candidate = self._scanner:scan_single_widths(last, bptr)
+  self._open_quote_candidate = self._parser:scan_single_widths(last, bptr)
 end
 
 function Metrics:step(units, budget_ns)
   width_mod.sync_options()
-  local queue, store, scanner = self._queue, self._store, self._scanner
-  local bptr = self:_get_bptr()
+  local queue, store, parser = self._queue, self._store, self._parser
+  local bptr = self._parser.reader:buf_ptr()
   local total_lines = store.nlines
 
   -- Notify only if a bulk parse genuinely runs for > 1 second.
@@ -269,8 +259,8 @@ function Metrics:step(units, budget_ns)
     local q = queue[1]
     if
       q
-      and total_lines >= parallel_scan.min_lines
-      and parallel_scan.available
+      and total_lines >= parallel.min_lines
+      and parallel.available
       and not self._skip_parallel
       and store:is_uniform()
     then
@@ -282,7 +272,7 @@ function Metrics:step(units, budget_ns)
           rows = rows - rows % Store.CAP
         end
         local scanned, mostly_repaired =
-          parallel_scan.scan_range(scanner, store, bptr, q.s, rows, total_lines, self._opts.parser.workers, budget_ns)
+          parallel.scan_range(parser, store, bptr, q.s, rows, total_lines, self._opts.parser.workers, budget_ns)
         if mostly_repaired then
           self._skip_parallel = true
         end
@@ -295,7 +285,7 @@ function Metrics:step(units, budget_ns)
           end
           return #queue == 0
         end
-      elseif available >= parallel_scan.min_lines then
+      elseif available >= parallel.min_lines then
         -- A multiline record crossed the slice boundary. Finish just this partial block.
         remaining = Store.CAP - offset
       end
@@ -316,7 +306,7 @@ function Metrics:step(units, budget_ns)
     local chunk_end = math.min(start + remaining - 1, q.e)
     local next_line = start
     while next_line <= chunk_end do
-      next_line = scanner:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
+      next_line = parser:scan_record(next_line, total_lines, store, bptr, on_open_quote) + 1
     end
     q.s = next_line
     remaining = remaining - (next_line - start)
@@ -348,16 +338,16 @@ function Metrics:step(units, budget_ns)
 end
 
 function Metrics:_recompute_globals()
-  local store, scanner = self._store, self._scanner
+  local store, parser = self._store, self._parser
   local blocks = store.blocks
-  local bptr = self:_get_bptr()
+  local bptr = self._parser.reader:buf_ptr()
 
   -- Rescan any stale blocks to ensure exact per-block maxima and holder bits.
   local start_lnum = 1
   local ncols = 0
   for _, block in ipairs(blocks) do
     if block.stale then
-      scanner:rescan_block_max(block, start_lnum, bptr)
+      parser:rescan_block_max(block, start_lnum, bptr)
     end
     if block.bnc > ncols then
       ncols = block.bnc
@@ -421,7 +411,7 @@ function Metrics:_recompute_globals()
 end
 
 function Metrics:finish(err)
-  self._parser:invalidate_cache()
+  self._parser.reader:invalidate()
   self._seg_gen = self._seg_gen + 1
   local widths_changed = false
   if not err then
@@ -477,7 +467,7 @@ function Metrics:clear()
   if self._job and not self._job:is_idle() then
     self._job:cancel()
   else
-    self._parser:invalidate_cache()
+    self._parser.reader:invalidate()
     self._queue, self._callbacks, self._changed = {}, {}, {}
   end
 end
@@ -488,7 +478,7 @@ function Metrics:dispose()
   end
   self._disposed = true
   self:clear()
-  self._parser, self._job, self._scanner = nil, nil, nil
+  self._parser, self._job = nil, nil
 end
 
 --- On-demand segment parsing for a single line, with 1-entry generation-keyed cache.
@@ -508,11 +498,11 @@ function Metrics:_segments(lnum, kind, bptr)
   if kind == nil then
     kind = self._store:line(lnum)
     if not kind then
-      return self._scanner._segs, 0
+      return self._parser._segs, 0
     end
-    bptr = self:_get_bptr()
+    bptr = self._parser.reader:buf_ptr()
   end
-  local segs, nf = self._scanner:parse_line_segments(lnum, kind, bptr)
+  local segs, nf = self._parser:parse_line_segments(lnum, kind, bptr)
   self._seg_lnum = lnum
   self._seg_cache_gen = self._seg_gen
   self._seg_width_gen = width_gen

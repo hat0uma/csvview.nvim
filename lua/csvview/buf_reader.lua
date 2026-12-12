@@ -4,28 +4,15 @@ local C = ffi.C
 local cast = ffi.cast
 local u8ptr_t = ffi.typeof("const uint8_t *")
 
-local M = {
-  available = nil,
-  get_fn = nil,
-  len_fn = nil,
-}
-
--- Declare each symbol independently so a prior `ffi.cdef` from another plugin
--- (for example `char *ml_get_buf(...)`) cannot prevent declaring the others.
+local M = {}
+-- Other plugins may have declared a subset of these symbols already.
 pcall(ffi.cdef, "void *buflist_findnr(int nr);")
 pcall(ffi.cdef, "const uint8_t *ml_get_buf(void *buf, int32_t lnum);")
 pcall(ffi.cdef, "int ml_get_buf_len(void *buf, int32_t lnum);")
-
-local fn_ok = pcall(function()
-  local raw_get = C.ml_get_buf
-  M.len_fn = C.ml_get_buf_len
-  -- Always cast to `const uint8_t *` because another plugin may have declared
-  -- `ml_get_buf` as returning signed `char *` (where UTF-8 bytes >= 0x80 are negative).
-  M.get_fn = function(buf_ptr, lnum)
-    return cast(u8ptr_t, raw_get(buf_ptr, lnum))
-  end
+local ok, get_line, get_len = pcall(function()
+  return C.ml_get_buf, C.ml_get_buf_len
 end)
-if not fn_ok then
+if not ok then
   M.available = false
 end
 
@@ -50,8 +37,8 @@ local function ensure_probed()
       if buf_ptr == nil then
         return false
       end
-      local line1_ptr = cast(u8ptr_t, C.ml_get_buf(buf_ptr, 1))
-      local line1_len = C.ml_get_buf_len(buf_ptr, 1)
+      local line1_ptr = cast(u8ptr_t, get_line(buf_ptr, 1))
+      local line1_len = get_len(buf_ptr, 1)
       -- Verify unsigned byte indexing on UTF-8 ('日' starts with 0xE6 = 230, never -26).
       if
         line1_ptr == nil
@@ -61,8 +48,8 @@ local function ensure_probed()
       then
         return false
       end
-      local line2_ptr = cast(u8ptr_t, C.ml_get_buf(buf_ptr, 2))
-      local line2_len = C.ml_get_buf_len(buf_ptr, 2)
+      local line2_ptr = cast(u8ptr_t, get_line(buf_ptr, 2))
+      local line2_len = get_len(buf_ptr, 2)
       if line2_ptr == nil or line2_len ~= #sample2 then
         return false
       end
@@ -105,7 +92,69 @@ end
 ---@return ffi.cdata* ptr const uint8_t*
 ---@return integer len byte length
 function M.get_line(buf_ptr, lnum)
-  return cast(u8ptr_t, C.ml_get_buf(buf_ptr, lnum)), C.ml_get_buf_len(buf_ptr, lnum)
+  return cast(u8ptr_t, get_line(buf_ptr, lnum)), get_len(buf_ptr, lnum)
+end
+
+--- Fetch up to count lines starting at a 1-based line number.
+function M.get_lines(bufnr, first, count)
+  return vim.api.nvim_buf_get_lines(bufnr, first - 1, first - 1 + count, false)
+end
+
+local CHUNK_SIZE = 1000
+
+---@class CsvView.BufferReader
+---@field bufnr? integer
+---@field lines? string[]
+---@field private cache? string[]
+---@field private first? integer
+---@field private allow_memline boolean
+local Reader = {}
+Reader.__index = Reader
+
+---@param input integer|string[] Buffer number or in-memory sample
+---@param allow_memline boolean
+---@return CsvView.BufferReader
+function M.new(input, allow_memline)
+  if type(input) == "table" then
+    return setmetatable({ lines = input, allow_memline = false }, Reader)
+  end
+  return setmetatable({ bufnr = input, allow_memline = allow_memline }, Reader)
+end
+
+function Reader:line_count()
+  return self.lines and #self.lines or vim.api.nvim_buf_line_count(self.bufnr)
+end
+
+function Reader:invalidate()
+  self.cache = nil
+end
+
+function Reader:buf_ptr()
+  if self.allow_memline then
+    return M.get_buf_ptr(self.bufnr)
+  end
+end
+
+--- Keep the backing Lua strings alive until the next read or invalidation.
+function Reader:line_ptr(lnum, buf_ptr)
+  if buf_ptr ~= nil then
+    local ptr, len = M.get_line(buf_ptr, lnum)
+    return ptr, len, true
+  end
+  local line
+  if self.lines then
+    line = self.lines[lnum]
+  else
+    if not self.cache or lnum < self.first or lnum >= self.first + #self.cache then
+      self.cache = M.get_lines(self.bufnr, lnum, CHUNK_SIZE)
+      self.first = lnum
+    end
+    line = self.cache[lnum - self.first + 1]
+  end
+  if not line then
+    return nil, 0, false
+  end
+  return cast(u8ptr_t, line), #line, false
 end
 
 return M

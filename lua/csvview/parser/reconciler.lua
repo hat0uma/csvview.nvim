@@ -1,8 +1,8 @@
 --- Boundary reconciliation and slow-row folding for speculative parallel CSV scanning.
 ---
---- Pairs with `csvview.scan_oracle` (entry speculation) and `csvview.scan_worker` (parallel body):
+--- Pairs with `csvview.parser.oracle` (entry speculation) and `csvview.parser.worker` (parallel body):
 --- validates each block's speculated starting quote state in file order, stitches cross-block
---- multiline records, repairs mis-speculated or forced-repair blocks via the exact `Scanner`,
+--- multiline records, repairs mis-speculated or forced-repair blocks via the exact `Parser`,
 --- and folds display widths for rows deferred by workers (`slow_rows`).
 
 local Store = require("csvview.store")
@@ -34,13 +34,13 @@ function M.new_state()
 end
 
 --- Compute exact display widths on the main thread for rows flagged in `slow_rows` and fold into `store`.
----@param scanner CsvView.Scanner
+---@param parser CsvView.Parser
 ---@param store CsvView.Store
 ---@param store_block_idx integer 1-based block index in `store`
 ---@param block_start integer 1-based first line number of the block
 ---@param rows integer[]? 0-based row indices within the block
 ---@param buf_ptr ffi.cdata*?
-local function fold_slow_rows(scanner, store, store_block_idx, block_start, rows, buf_ptr)
+local function fold_slow_rows(parser, store, store_block_idx, block_start, rows, buf_ptr)
   if not rows then
     return
   end
@@ -49,7 +49,7 @@ local function fold_slow_rows(scanner, store, store_block_idx, block_start, rows
     local lnum = block_start + slot
     local kind, _, col_offset = store:line(lnum)
     if kind then
-      local widths, field_count = scanner:scan_line_widths(lnum, kind == ML_CONT, buf_ptr)
+      local widths, field_count = parser:scan_line_widths(lnum, kind == ML_CONT, buf_ptr)
       if widths ~= nil and field_count > 0 then
         store:fold_block_widths(store_block_idx, slot, col_offset, widths, 0, field_count)
       end
@@ -57,25 +57,25 @@ local function fold_slow_rows(scanner, store, store_block_idx, block_start, rows
   end
 end
 
---- Scan `[from_lnum, to_lnum]` sequentially via `Scanner:scan_record` and return the final committed line number.
----@param scanner CsvView.Scanner
+--- Scan `[from_lnum, to_lnum]` sequentially via `Parser:scan_record` and return the final committed line number.
+---@param parser CsvView.Parser
 ---@param store CsvView.Store
 ---@param buf_ptr ffi.cdata*?
 ---@param from_lnum integer
 ---@param to_lnum integer
 ---@param total_lines integer
 ---@return integer last_lnum
-local function repair_lines(scanner, store, buf_ptr, from_lnum, to_lnum, total_lines)
+local function repair_lines(parser, store, buf_ptr, from_lnum, to_lnum, total_lines)
   local cur_lnum = from_lnum
   while cur_lnum <= to_lnum do
-    cur_lnum = scanner:scan_record(cur_lnum, total_lines, store, buf_ptr) + 1
+    cur_lnum = parser:scan_record(cur_lnum, total_lines, store, buf_ptr) + 1
   end
   return cur_lnum - 1
 end
 
 --- Reconcile speculative block boundaries in file order, stitching cross-block multiline records,
 --- recovering from mis-speculations or `max_lookahead` truncations, and resolving `slow_rows`.
----@param scanner CsvView.Scanner
+---@param parser CsvView.Parser
 ---@param store CsvView.Store
 ---@param buf_ptr ffi.cdata*?
 ---@param first_block_idx integer 1-based Store block index of `block_idx = 0`
@@ -86,7 +86,7 @@ end
 ---@param state CsvView.ScanReconciler.State
 ---@return integer scanned_lines
 ---@return boolean mostly_missed
-function M.reconcile(scanner, store, buf_ptr, first_block_idx, start_lnum, nrows, num_blocks, total_lines, state)
+function M.reconcile(parser, store, buf_ptr, first_block_idx, start_lnum, nrows, num_blocks, total_lines, state)
   local slice_end = start_lnum + nrows - 1
   local repaired_end = start_lnum - 1
   local prev_open_start = nil ---@type integer?
@@ -103,46 +103,46 @@ function M.reconcile(scanner, store, buf_ptr, first_block_idx, start_lnum, nrows
     if state.force_repair[block_idx] then
       misses = misses + 1
       local from = prev_open_start or math.max(block_start, repaired_end + 1)
-      repaired_end = repair_lines(scanner, store, buf_ptr, from, block_end, total_lines)
+      repaired_end = repair_lines(parser, store, buf_ptr, from, block_end, total_lines)
       prev_open_start = nil
     elseif repaired_end >= block_start then
       -- An earlier repaired multiline record spilled into this block.
       if guessed_open and block_start + state.prefix_rows[block_idx] - 1 == repaired_end then
-        fold_slow_rows(scanner, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
+        fold_slow_rows(parser, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
         prev_open_start = next_open
       else
         misses = misses + 1
-        repaired_end = repair_lines(scanner, store, buf_ptr, repaired_end + 1, block_end, total_lines)
+        repaired_end = repair_lines(parser, store, buf_ptr, repaired_end + 1, block_end, total_lines)
         store:mark_block_stale(store_block_idx)
         prev_open_start = nil
       end
     elseif need_open ~= guessed_open then
       misses = misses + 1
       store:reset_block(store_block_idx)
-      repaired_end = repair_lines(scanner, store, buf_ptr, prev_open_start or block_start, block_end, total_lines)
+      repaired_end = repair_lines(parser, store, buf_ptr, prev_open_start or block_start, block_end, total_lines)
       prev_open_start = nil
     elseif prev_open_start ~= nil then
       -- Speculation hit on an open multiline boundary: stitch only the single boundary record.
-      local rec_end = scanner:scan_record(prev_open_start, total_lines, store, buf_ptr)
+      local rec_end = parser:scan_record(prev_open_start, total_lines, store, buf_ptr)
       local expected_end = block_start + state.prefix_rows[block_idx] - 1
       if rec_end ~= expected_end then
         misses = misses + 1
-        repaired_end = repair_lines(scanner, store, buf_ptr, rec_end + 1, block_end, total_lines)
+        repaired_end = repair_lines(parser, store, buf_ptr, rec_end + 1, block_end, total_lines)
         store:mark_block_stale(store_block_idx)
         prev_open_start = nil
       else
-        fold_slow_rows(scanner, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
+        fold_slow_rows(parser, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
         prev_open_start = next_open
       end
     else
       -- Speculation hit on a clean boundary: zero lines to re-parse.
-      fold_slow_rows(scanner, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
+      fold_slow_rows(parser, store, store_block_idx, block_start, state.slow_rows[block_idx], buf_ptr)
       prev_open_start = next_open
     end
   end
 
   if prev_open_start ~= nil then
-    local rec_end = scanner:scan_record(prev_open_start, total_lines, store, buf_ptr)
+    local rec_end = parser:scan_record(prev_open_start, total_lines, store, buf_ptr)
     if rec_end > repaired_end then
       repaired_end = rec_end
     end

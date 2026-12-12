@@ -43,7 +43,7 @@ local M = {}
 ---@type string
 M.JOB_TYPE = "CsvViewScanJob"
 
---- Shared C payload layout exchanged between `parallel_scan.lua` and `scan_worker.lua`.
+--- Shared C payload layout exchanged between `parallel.lua` and `worker.lua`.
 --- Contains only CSV scan inputs and per-block aggregated outputs (no thread/OS sync fields).
 ---@type string
 M.JOB_CDEF = [[
@@ -84,14 +84,14 @@ M.JOB_CDEF = [[
 
 --- Upvalue-free worker factory executed once per worker thread by `WorkerPool`.
 --- Returns a per-job handler `process(job)` organized into three clear responsibilities:
----   1. Start-State Oracle (`csvview.scan_oracle`)
----   2. Unified CSV line scanner (`scan_line` / `scan_multiline_record`)
+---   1. Start-State Oracle (`csvview.parser.oracle`)
+---   2. Unified CSV line parser (`scan_line` / `scan_multiline_record`)
 ---   3. Per-worker block accumulator (`begin_job` / `write_row` / `fold_row_widths` / `finish_job`)
 ---@param ffi_t table Worker-local `ffi` module
 ---@return fun(job: CsvView.ScanJob)
 function M.create_handler(ffi_t)
   local bit_t = require("bit")
-  local oracle_t = require("csvview.scan_oracle")
+  local oracle_t = require("csvview.parser.oracle")
   local utf8_t = require("csvview.utf8")
 
   local band, bor, lshift, rshift = bit_t.band, bit_t.bor, bit_t.lshift, bit_t.rshift
@@ -281,7 +281,7 @@ function M.create_handler(ffi_t)
   end
 
   ------------------------------------------------------------------------------
-  -- CSV Line & Multiline Record Scanner
+  -- CSV Line & Multiline Record Parser
   ------------------------------------------------------------------------------
 
   --- Compute Tier-1 BMP UTF-8 display width from the shared read-only `width_cache`.
@@ -323,7 +323,7 @@ function M.create_handler(ffi_t)
     return total_width
   end
 
-  --- Unified CSV line scanner for both single-line records and multiline continuation lines.
+  --- Unified CSV line parser for both single-line records and multiline continuation lines.
   --- Writes each field's display width (or `-1` if slow) into `widths_buf[widths_offset ..]`.
   ---@param width_cache ffi.cdata*
   ---@param data ffi.cdata*

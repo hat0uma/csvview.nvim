@@ -3,11 +3,10 @@ local Metrics = require("csvview.metrics")
 local Parser = require("csvview.parser")
 local buf_reader = require("csvview.buf_reader")
 local config = require("csvview.config")
-local parallel_scan = require("csvview.parallel_scan")
+local parallel = require("csvview.parser.parallel")
 local snapshot_metrics = require("tests.metrics_snapshot")
-local util = require("csvview.util")
 
-describe("differential scanner verification", function()
+describe("differential parser verification", function()
   local buf, saved_ambiwidth, saved_fillchars, saved_listchars
 
   before_each(function()
@@ -28,13 +27,7 @@ describe("differential scanner verification", function()
   end)
 
   local function scan_lines(lines, opts, quote, delim)
-    local parser = Parser:new_with_source(
-      quote:byte(),
-      delim,
-      util.create_is_comment(opts),
-      opts.parser.max_lookahead,
-      Parser.LinesSource:new(lines)
-    )
+    local parser = Parser.new(lines, opts.parser, quote, delim)
     local metrics = Metrics:new(buf, opts, parser)
     metrics:compute_buffer()
     metrics:flush()
@@ -53,7 +46,7 @@ describe("differential scanner verification", function()
     -- Main-thread only via config (`parser.workers = 0`)
     local opts_w0 = vim.deepcopy(opts)
     opts_w0.parser.workers = 0
-    local p_lua = Parser:new(buf, opts_w0, quote, delim)
+    local p_lua = Parser.new(buf, opts_w0.parser, quote, delim)
     local m_lua = Metrics:new(buf, opts_w0, p_lua)
     m_lua:compute_buffer()
     m_lua:flush()
@@ -61,10 +54,10 @@ describe("differential scanner verification", function()
     m_lua:dispose()
 
     -- Pure LuaJIT parallel uv.new_thread engine (default auto workers, forced on all sizes)
-    if parallel_scan.available then
-      local saved_min = parallel_scan.min_lines
-      parallel_scan.min_lines = 1
-      local p_par = Parser:new(buf, opts, quote, delim)
+    if parallel.available then
+      local saved_min = parallel.min_lines
+      parallel.min_lines = 1
+      local p_par = Parser.new(buf, opts.parser, quote, delim)
       local m_par = Metrics:new(buf, opts, p_par)
       m_par:compute_buffer()
       m_par:flush()
@@ -74,7 +67,7 @@ describe("differential scanner verification", function()
       -- Single worker thread via config (`parser.workers = 1`)
       local opts_w1 = vim.deepcopy(opts)
       opts_w1.parser.workers = 1
-      local p_w1 = Parser:new(buf, opts_w1, quote, delim)
+      local p_w1 = Parser.new(buf, opts_w1.parser, quote, delim)
       local m_w1 = Metrics:new(buf, opts_w1, p_w1)
       m_w1:compute_buffer()
       m_w1:flush()
@@ -84,18 +77,45 @@ describe("differential scanner verification", function()
       -- Pure LuaJIT parallel uv.new_thread engine (public nvim_buf_get_lines fallback)
       local saved_br = buf_reader.available
       buf_reader.available = false
-      local p_pub = Parser:new(buf, opts, quote, delim)
+      local p_pub = Parser.new(buf, opts.parser, quote, delim)
       local m_pub = Metrics:new(buf, opts, p_pub)
       m_pub:compute_buffer()
       m_pub:flush()
       buf_reader.available = saved_br
-      parallel_scan.min_lines = saved_min
+      parallel.min_lines = saved_min
       assert.same(expected, snapshot_metrics(m_pub), label .. " (parallel public API)")
       m_pub:dispose()
     end
   end
 
-  it("matches LinesSource on Unicode, tabs, controls, combining marks, and quotes", function()
+  it("rereads public API chunks after a splice across the cache boundary", function()
+    local lines = {}
+    for i = 1, 1002 do
+      lines[i] = "a,b"
+    end
+    lines[1000], lines[1001] = 'a,"first', 'last",c'
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local opts = config.get({ parser = { delimiter = ",", workers = 0 } })
+    local parser = Parser.new(buf, opts.parser, '"', ",")
+    local metrics = Metrics:new(buf, opts, parser)
+    local saved = buf_reader.available
+    buf_reader.available = false
+    local ok, err = pcall(function()
+      metrics:compute_buffer()
+      metrics:flush()
+      assert.same(scan_lines(lines, opts, '"', ","), snapshot_metrics(metrics))
+      api.nvim_buf_set_lines(buf, 999, 1001, false, { "changed,after,splice,4" })
+      metrics:update(999, 1001, 1000)
+      metrics:flush()
+      local edited = api.nvim_buf_get_lines(buf, 0, -1, false)
+      assert.same(scan_lines(edited, opts, '"', ","), snapshot_metrics(metrics))
+    end)
+    buf_reader.available = saved
+    metrics:dispose()
+    assert(ok, err)
+  end)
+
+  it("matches in-memory input on Unicode, tabs, controls, combining marks, and quotes", function()
     local lines = {
       "# header comment",
       "// second comment",
@@ -128,7 +148,7 @@ describe("differential scanner verification", function()
     }, "edge-case corpus")
   end)
 
-  it("matches LinesSource with ambiwidth=double", function()
+  it("matches in-memory input with ambiwidth=double", function()
     vim.o.fillchars = ""
     vim.o.listchars = ""
     vim.o.ambiwidth = "double"
@@ -140,7 +160,7 @@ describe("differential scanner verification", function()
     verify_all_engines(lines, { parser = { delimiter = "," } }, "ambiwidth=double")
   end)
 
-  it("matches LinesSource with multi-byte and special delimiters", function()
+  it("matches in-memory input with multi-byte and special delimiters", function()
     local lines = {
       "a|||b|||c",
       '"x|||y"|||123|||日本語',
@@ -162,7 +182,7 @@ describe("differential scanner verification", function()
     verify_all_engines(eq_lines, { parser = { delimiter = '"', quote_char = '"' } }, "delim == quote")
   end)
 
-  it("matches LinesSource across multi-block pipelined threshold (> 4096 lines)", function()
+  it("matches in-memory input across multi-block pipelined threshold (> 4096 lines)", function()
     local lines = {}
     -- 5000 lines exercises 5 Store blocks + native pipelined worker pool (> 4096 rows).
     for i = 1, 5000 do
@@ -199,7 +219,7 @@ describe("differential scanner verification", function()
     }, "5000-line cross-block multiline seam")
   end)
 
-  it("matches LinesSource on wide lines (>500B, >40 cols) and scattered multiline across blocks", function()
+  it("matches in-memory input on wide lines (>500B, >40 cols) and scattered multiline across blocks", function()
     local parts = {}
     for c = 1, 45 do
       parts[c] = string.format("col_%02d_value_123", c)
@@ -221,7 +241,7 @@ describe("differential scanner verification", function()
     }, "5000-line wide + scattered multiline")
   end)
 
-  it("matches LinesSource on seeded random fuzz inputs", function()
+  it("matches in-memory input on seeded random fuzz inputs", function()
     local tokens = {
       "abc",
       "123",
@@ -309,7 +329,7 @@ describe("differential scanner verification", function()
     end
   end)
 
-  it("matches LinesSource on heavy multi-block multiline CSV with emoji, combining marks, and comments", function()
+  it("matches in-memory input on heavy multi-block multiline CSV with emoji, combining marks, and comments", function()
     local lines = { "id,title,desc,assignee,status" }
     for rec = 1, 350 do
       lines[#lines + 1] = string.format('%d,日本語タイトル%d,"## Summary / 概要', rec, rec)
@@ -347,7 +367,7 @@ describe("differential scanner verification", function()
     }, "cross-block max_lookahead truncation")
   end)
 
-  it("matches LinesSource on a multiline record spanning 3+ blocks", function()
+  it("matches in-memory input on a multiline record spanning 3+ blocks", function()
     local lines = { "c1,c2,c3" }
     for i = 2, 4500 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
@@ -369,7 +389,7 @@ describe("differential scanner verification", function()
     }, "3+ block spanning multiline")
   end)
 
-  it("matches LinesSource under consecutive Oracle mis-speculations across many blocks", function()
+  it("matches in-memory input under consecutive Oracle mis-speculations across many blocks", function()
     -- 10 blocks (10,240 lines): keep a multiline quote open across nearly every block boundary
     -- with continuation lines that resemble normal 3-column CSV rows so Oracle mis-speculates.
     local lines = { "a,b,c" }
@@ -390,7 +410,7 @@ describe("differential scanner verification", function()
     }, "consecutive Oracle mis-speculations")
   end)
 
-  it("matches LinesSource when force_repair (embedded NUL) mixes with cross-block multiline", function()
+  it("matches in-memory input when force_repair (embedded NUL) mixes with cross-block multiline", function()
     local lines = { "a,b,c" }
     for i = 2, 3500 do
       lines[i] = string.format("row%d,val%d,%d", i, i, i)
@@ -410,7 +430,7 @@ describe("differential scanner verification", function()
     }, "force_repair mixed with multiline")
   end)
 
-  it("matches LinesSource when an unclosed quote crosses a block boundary to EOF", function()
+  it("matches in-memory input when an unclosed quote crosses a block boundary to EOF", function()
     local lines = { "a,b,c" }
     for i = 2, 2100 do
       lines[i] = string.format("r%d,v%d,%d", i, i, i)
@@ -424,7 +444,7 @@ describe("differential scanner verification", function()
     }, "unclosed quote crossing block to EOF")
   end)
 
-  it("matches LinesSource across parallel slice boundaries with cross-slice multiline records", function()
+  it("matches in-memory input across parallel slice boundaries with cross-slice multiline records", function()
     local Store = require("csvview.store")
     local saved_slice = Metrics._parallel_slice_lines
     Metrics._parallel_slice_lines = Store.CAP * 2 -- 2048 lines per slice -> 3 slices for 5000 lines
@@ -449,7 +469,7 @@ describe("differential scanner verification", function()
     assert(ok, err)
   end)
 
-  it("matches LinesSource on multi-block seeded random fuzz inputs across multiple seeds", function()
+  it("matches in-memory input on multi-block seeded random fuzz inputs across multiple seeds", function()
     local tokens = {
       "abc",
       "12345",
@@ -534,10 +554,10 @@ describe("differential scanner verification", function()
     end
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     local opts = config.get({ parser = { delimiter = "," } })
-    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
-    local saved = parallel_scan.scan_range
+    local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
+    local saved = parallel.scan_range
     local attempts = 0
-    parallel_scan.scan_range = function()
+    parallel.scan_range = function()
       attempts = attempts + 1
       return nil
     end
@@ -545,14 +565,14 @@ describe("differential scanner verification", function()
       metrics:compute_buffer()
       metrics:flush()
     end)
-    parallel_scan.scan_range = saved
+    parallel.scan_range = saved
     metrics:dispose()
     assert(ok, err)
     assert.equals(0, attempts)
   end)
 
   it("learns unseen BMP widths before submitting the whole range", function()
-    if not parallel_scan.available then
+    if not parallel.available then
       return
     end
     local cap = require("csvview.store").CAP
@@ -562,7 +582,7 @@ describe("differential scanner verification", function()
     end
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     local opts = config.get({ parser = { delimiter = ",", workers = 1 } })
-    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
+    local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', ","))
     require("csvview.width").reset()
     metrics._store:reset(#lines)
     metrics._queue = { { s = 1, e = #lines } }
@@ -575,8 +595,8 @@ describe("differential scanner verification", function()
     metrics:dispose()
   end)
 
-  it("yields early on tight budget_ns during parallel scan and still matches LinesSource", function()
-    if not parallel_scan.available then
+  it("yields early on tight budget_ns during parallel scan and still matches in-memory input", function()
+    if not parallel.available then
       return
     end
     local lines = { "c1,c2,c3" }
@@ -589,7 +609,7 @@ describe("differential scanner verification", function()
 
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     local opts = config.get({ parser = { delimiter = ",", quote_char = '"', max_lookahead = 10 } })
-    local parser = Parser:new(buf, opts, '"', ",")
+    local parser = Parser.new(buf, opts.parser, '"', ",")
     local metrics = Metrics:new(buf, opts, parser)
     metrics._store:reset(#lines)
     metrics._queue = { { s = 1, e = #lines } }
