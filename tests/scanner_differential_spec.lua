@@ -631,6 +631,54 @@ describe("differential scanner verification", function()
     csvview.disable(buf)
   end)
 
+  it("does not start parallel scanning for the tail of a small buffer", function()
+    local lines = {}
+    for i = 1, 1500 do
+      lines[i] = "a,b,c"
+    end
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local opts = config.get({ parser = { delimiter = "," } })
+    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
+    local saved = parallel_scan.scan_range
+    local attempts = 0
+    parallel_scan.scan_range = function()
+      attempts = attempts + 1
+      return nil
+    end
+    local ok, err = pcall(function()
+      metrics:compute_buffer()
+      metrics:flush()
+    end)
+    parallel_scan.scan_range = saved
+    metrics:dispose()
+    assert(ok, err)
+    assert.equals(0, attempts)
+  end)
+
+  it("learns unseen BMP widths before submitting the whole range", function()
+    if not parallel_scan.available then
+      return
+    end
+    local cap = require("csvview.store").CAP
+    local lines = {}
+    for i = 1, cap * 5 do
+      lines[i] = i <= cap and "a,b" or "abc,京都"
+    end
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local opts = config.get({ parser = { delimiter = ",", workers = 1 } })
+    local metrics = Metrics:new(buf, opts, Parser:new(buf, opts, '"', ","))
+    require("csvview.width").reset()
+    metrics._store:reset(#lines)
+    metrics._queue = { { s = 1, e = #lines } }
+    metrics._bulk = true
+    assert.is_false(metrics:step(50, math.huge))
+    assert.equals(2 * cap + 1, metrics._queue[1].s)
+    assert.is_true(metrics:step(50, math.huge))
+    metrics:finish()
+    assert.equals(4, metrics:column_width(2))
+    metrics:dispose()
+  end)
+
   it("yields early on tight budget_ns during parallel scan and still matches reference parser", function()
     if not parallel_scan.available then
       return

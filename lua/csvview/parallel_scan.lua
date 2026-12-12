@@ -457,16 +457,19 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   local state = ScanReconciler.new_state()
   local next_block_idx = 0
   local failed = false
+  local cache_misses = 0
 
   ---@return boolean
-  local function budget_exceeded()
-    return has_budget and next_block_idx > 0 and (uv.hrtime() - start_ns) >= budget_ns
+  local function should_drain()
+    -- After a block's worth of misses let reconciliation teach the shared
+    -- cache before workers scan more data. Unsafe widths cannot be learned.
+    return cache_misses >= CAP or (has_budget and next_block_idx > 0 and (uv.hrtime() - start_ns) >= budget_ns)
   end
 
   ---@param slot CsvView.WorkerSlot<CsvView.ScanJob>
   ---@return boolean submitted
   local function submit_next_block(slot)
-    while next_block_idx < num_blocks and not budget_exceeded() do
+    while next_block_idx < num_blocks and not should_drain() do
       local block_idx = next_block_idx
       next_block_idx = next_block_idx + 1
       if
@@ -492,7 +495,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
   end
 
   local loop_ok, loop_err = pcall(function()
-    while next_block_idx < num_blocks and not budget_exceeded() do
+    while next_block_idx < num_blocks and not should_drain() do
       local slot = active_pool:acquire()
       if not slot then
         break
@@ -510,6 +513,7 @@ function M.scan_range(scanner, store, buf_ptr, start_lnum, nrows, total_lines, w
         break
       end
       harvest_block(completed, store, first_block_idx, state)
+      cache_misses = cache_misses + completed.job.cache_misses
       submit_next_block(completed)
     end
   end)

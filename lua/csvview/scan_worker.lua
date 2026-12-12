@@ -29,6 +29,7 @@ assert(Store.TERMINATED == 1 and Store.CAP == 1024)
 ---@field uniform_nf integer
 ---@field nc integer
 ---@field slow_count integer
+---@field cache_misses integer
 ---@field holders ffi.cdata*
 ---@field slow_rows ffi.cdata*
 ---@field nf ffi.cdata*
@@ -72,6 +73,7 @@ M.JOB_CDEF = [[
     uint32_t uniform_nf;
     uint32_t nc;
     uint32_t slow_count;
+    uint32_t cache_misses;
     uint32_t holders[32];
     uint16_t slow_rows[1024];
     uint32_t nf[1024];
@@ -159,6 +161,7 @@ function M.create_handler(ffi_t)
   ---@param job CsvView.ScanJob
   local function begin_job(job)
     cur_job = job
+    job.cache_misses = 0
     cur_col_max = ffi_t.cast("int32_t *", ffi_t.cast("uintptr_t", job.bmax_ptr))
     cur_col_max_cap = job.bmax_cap
     cur_holders = job.holders
@@ -309,7 +312,10 @@ function M.create_handler(ffi_t)
           return -1
         end
         local cached = width_cache[codepoint]
-        if cached == CACHE_EMPTY or cached == CACHE_UNSAFE then
+        if cached == CACHE_EMPTY then
+          cur_job.cache_misses = cur_job.cache_misses + 1
+          return -1
+        elseif cached == CACHE_UNSAFE then
           return -1
         end
         total_width = total_width + cached - CACHE_WIDTH_BIAS

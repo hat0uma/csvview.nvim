@@ -288,53 +288,44 @@ function Metrics:step(units, budget_ns)
 
   local remaining = math.max(1, units)
   if self._bulk and budget_ns and budget_ns > 0 then
-    -- Chunked Pure LuaJIT uv.new_thread parallel pipeline: works for arbitrary file sizes
-    -- (including millions of lines) while staying within the scheduler frame budget.
-    local realigning = false
-    local q = queue[1]
-    if parallel_scan.available and not self._skip_parallel and q and store._uniform then
-      local avail = q.e - q.s + 1
-      if (q.s - 1) % Store.CAP == 0 then
-        local is_tail = q.s + avail - 1 == total_lines
-        if avail >= parallel_scan.min_lines or (q.orig_s and (is_tail or avail >= Store.CAP)) then
-          local slice_rows = math.min(avail, self._parallel_slice_lines)
-          if q.s + slice_rows - 1 < total_lines then
-            slice_rows = math.floor(slice_rows / Store.CAP) * Store.CAP
-          end
-          if slice_rows > 0 then
-            local scanned, mostly_repaired = parallel_scan.scan_range(
-              scanner,
-              store,
-              bptr,
-              q.s,
-              slice_rows,
-              total_lines,
-              self._opts.parser.workers,
-              budget_ns
-            )
-            if mostly_repaired then
-              self._skip_parallel = true
-            end
-            if scanned and scanned > 0 then
-              q.orig_s = q.orig_s or q.s
-              q.s = q.s + scanned
-              if q.s > q.e then
-                self._changed[#self._changed + 1] = { s = q.orig_s, e = q.s - 1 }
-                table.remove(queue, 1)
-              end
-              return #queue == 0
-            end
-          end
-        end
-      elseif avail >= parallel_scan.min_lines then
-        -- Finish just the remainder of this partial block so the next step realigns on Store.CAP.
-        local to_boundary = Store.CAP - ((q.s - 1) % Store.CAP)
-        remaining = math.max(1, to_boundary)
-        realigning = true
-      end
-    end
-    if not realigning and units >= 50 then
+    -- Bulk scans cover the whole buffer. Use the original size for the threshold:
+    -- q.orig_s is set after any sequential step, even if no pool was started.
+    if units >= 50 then
       remaining = math.max(remaining, BULK_BATCH_LINES)
+    end
+    local q = queue[1]
+    if
+      q
+      and total_lines >= parallel_scan.min_lines
+      and parallel_scan.available
+      and not self._skip_parallel
+      and store:is_uniform()
+    then
+      local offset = (q.s - 1) % Store.CAP
+      local available = q.e - q.s + 1
+      if offset == 0 then
+        local rows = math.min(available, self._parallel_slice_lines)
+        if rows < available then
+          rows = rows - rows % Store.CAP
+        end
+        local scanned, mostly_repaired =
+          parallel_scan.scan_range(scanner, store, bptr, q.s, rows, total_lines, self._opts.parser.workers, budget_ns)
+        if mostly_repaired then
+          self._skip_parallel = true
+        end
+        if scanned and scanned > 0 then
+          q.orig_s = q.orig_s or q.s
+          q.s = q.s + scanned
+          if q.s > q.e then
+            self._changed[#self._changed + 1] = { s = q.orig_s, e = q.s - 1 }
+            table.remove(queue, 1)
+          end
+          return #queue == 0
+        end
+      elseif available >= parallel_scan.min_lines then
+        -- A multiline record crossed the slice boundary. Finish just this partial block.
+        remaining = Store.CAP - offset
+      end
     end
   end
 

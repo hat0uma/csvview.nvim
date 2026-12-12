@@ -409,64 +409,62 @@ local function match_delim(line_ptr, line_len, pos, delim_ffi, delim_len)
   return true
 end
 
---- Scan a single physical line into `self._ml_widths` starting at `widths_offset`.
-function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, initial_in_quote, widths_offset)
-  local cls = self._cls
-  local quote_byte = self._quote_byte
-  local delim_len = self._delim_len
-  local delim_ffi = self._delim_ffi
-
-  local field_count = 0
+-- One quote/delimiter state machine for metrics and on-demand rendering.
+-- A nil widths_offset selects segments, otherwise append to the record's width buffer.
+function Scanner:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, widths_offset)
+  local cls, quote_byte = self._cls, self._quote_byte
+  local delim_len, delim_ffi = self._delim_len, self._delim_ffi
   local field_start = 0
-  local i = 0
-  local has_non_ascii = false
-  local in_quote = initial_in_quote
-  local widths = self._ml_widths
-  local cap = self._ml_widths_cap
-
-  while i < line_len do
-    local char_class = cls[line_ptr[i]]
-    if char_class ~= CLS_ASCII then
-      if in_quote then
-        if char_class == CLS_QUOTE then
-          if i + 1 < line_len and line_ptr[i + 1] == quote_byte then
-            i = i + 1
-          else
-            in_quote = false
-          end
-        elseif char_class == CLS_WIDE then
-          has_non_ascii = true
-        end
-      elseif char_class == CLS_DELIM then
-        if delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len) then
-          local idx = widths_offset + field_count
-          if idx >= cap then
-            widths = self:_ensure_ml_widths(idx + 1)
-            cap = self._ml_widths_cap
-          end
-          widths[idx] = has_non_ascii and field_width_ptr(line_ptr, field_start, i, from_memline) or (i - field_start)
-          field_count = field_count + 1
-          i = i + delim_len - 1
-          field_start = i + 1
-          has_non_ascii = false
-        end
-      elseif char_class == CLS_QUOTE then
-        in_quote = true
-      else
-        has_non_ascii = true
-      end
+  local i, count, wide = field_start, 0, false
+  while true do
+    while i < line_len and cls[line_ptr[i]] == CLS_ASCII do
+      i = i + 1
     end
-    i = i + 1
+    local class = i < line_len and cls[line_ptr[i]]
+    if
+      not class
+      or (
+        class == CLS_DELIM
+        and not in_quote
+        and (delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len))
+      )
+    then
+      local width = wide and field_width_ptr(line_ptr, field_start, i, from_memline) or (i - field_start)
+      if widths_offset ~= nil then
+        local idx = widths_offset + count
+        if idx >= self._ml_widths_cap then
+          self:_ensure_ml_widths(idx + 1)
+        end
+        self._ml_widths[idx] = width
+      else
+        if count >= self._seg_cap then
+          self:_ensure_segs(count + 1)
+        end
+        local seg = self._segs[count]
+        seg.offset, seg.end_offset, seg.display_width = field_start, i, width
+        seg.is_number = (i > field_start and line_ptr[field_start] <= 0x39 and is_number_ptr(line_ptr, field_start, i))
+            and 1
+          or 0
+      end
+      count = count + 1
+      if not class then
+        return count, in_quote
+      end
+      i = i + delim_len
+      field_start, wide = i, false
+    else
+      if class == CLS_QUOTE then
+        if in_quote and i + 1 < line_len and line_ptr[i + 1] == quote_byte then
+          i = i + 1
+        else
+          in_quote = not in_quote
+        end
+      elseif class == CLS_WIDE then
+        wide = true
+      end
+      i = i + 1
+    end
   end
-
-  local idx = widths_offset + field_count
-  if idx >= cap then
-    widths = self:_ensure_ml_widths(idx + 1)
-  end
-  widths[idx] = has_non_ascii and field_width_ptr(line_ptr, field_start, line_len, from_memline)
-    or (line_len - field_start)
-  field_count = field_count + 1
-  return field_count, in_quote
 end
 
 --- Scan one record starting at `lnum`, committing structure + folding widths into `store`.
@@ -607,80 +605,8 @@ function Scanner:parse_line_segments(lnum, kind, buf_ptr)
     return self._segs, 0
   end
 
-  local cls = self._cls
-  local quote_byte = self._quote_byte
-  local delim_len = self._delim_len
-  local delim_ffi = self._delim_ffi
-
-  local segs = self._segs
-  local seg_cap = self._seg_cap
-  local field_count = 0
-  local field_start = 0
-  local i = 0
-  local has_non_ascii = false
-
-  while i < line_len do
-    local char_class = cls[line_ptr[i]]
-    if char_class ~= CLS_ASCII then
-      if in_quote then
-        if char_class == CLS_QUOTE then
-          if i + 1 < line_len and line_ptr[i + 1] == quote_byte then
-            i = i + 1
-          else
-            in_quote = false
-          end
-        elseif char_class == CLS_WIDE then
-          has_non_ascii = true
-        end
-      elseif char_class == CLS_DELIM then
-        if delim_len == 1 or match_delim(line_ptr, line_len, i, delim_ffi, delim_len) then
-          if field_count >= seg_cap then
-            segs = self:_ensure_segs(field_count + 1)
-            seg_cap = self._seg_cap
-          end
-          local seg = segs[field_count]
-          seg.offset = field_start
-          seg.end_offset = i
-          seg.display_width = has_non_ascii and field_width_ptr(line_ptr, field_start, i, from_memline)
-            or (i - field_start)
-          seg.is_number = (
-            i > field_start
-            and line_ptr[field_start] <= 0x39
-            and is_number_ptr(line_ptr, field_start, i)
-          )
-              and 1
-            or 0
-          field_count = field_count + 1
-          i = i + delim_len - 1
-          field_start = i + 1
-          has_non_ascii = false
-        end
-      elseif char_class == CLS_QUOTE then
-        in_quote = true
-      else
-        has_non_ascii = true
-      end
-    end
-    i = i + 1
-  end
-
-  if field_count >= seg_cap then
-    segs = self:_ensure_segs(field_count + 1)
-  end
-  local seg = segs[field_count]
-  seg.offset = field_start
-  seg.end_offset = line_len
-  seg.display_width = has_non_ascii and field_width_ptr(line_ptr, field_start, line_len, from_memline)
-    or (line_len - field_start)
-  seg.is_number = (
-    line_len > field_start
-    and line_ptr[field_start] <= 0x39
-    and is_number_ptr(line_ptr, field_start, line_len)
-  )
-      and 1
-    or 0
-  field_count = field_count + 1
-  return segs, field_count
+  local count = self:_scan_line_collect(line_ptr, line_len, from_memline, in_quote)
+  return self._segs, count
 end
 
 --- Parse a single line as SINGLE (used by retain_open_quote_widths) and return widths table.
