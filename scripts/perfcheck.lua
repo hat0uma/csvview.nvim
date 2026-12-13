@@ -1,9 +1,9 @@
 -- perfcheck.lua
 -- Usage:
---   nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
---   PERFCHECK_LINES=100000 PERFCHECK_COLS=20 nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
---   PERFCHECK_JSON=result.json nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
---   PERFCHECK_FILE=tests/fixtures/test.csv nvim --headless --clean -c "luafile tests/perfcheck.lua" -c "qa!"
+--   nvim --headless --clean -c "luafile scripts/perfcheck.lua" -c "qa!"
+--   PERFCHECK_LINES=100000 PERFCHECK_COLS=20 nvim --headless --clean -c "luafile scripts/perfcheck.lua" -c "qa!"
+--   PERFCHECK_JSON=result.json nvim --headless --clean -c "luafile scripts/perfcheck.lua" -c "qa!"
+--   PERFCHECK_FILE=tests/fixtures/test.csv nvim --headless --clean -c "luafile scripts/perfcheck.lua" -c "qa!"
 --
 -- Environment variables:
 --   PERFCHECK_COLD_ITERS  cold runs (one fresh nvim each)     (default: 5)
@@ -260,7 +260,7 @@ local function reset_probe(buf)
   probe.err = nil
 end
 
-require("csvview")
+require("csvview").setup()
 local CsvViewMetrics = require("csvview.metrics")
 local orig_compute_buffer = CsvViewMetrics.compute_buffer
 ---@diagnostic disable-next-line: duplicate-set-field
