@@ -530,6 +530,55 @@ describe("differential parser verification", function()
     end
   end)
 
+  it("measures quoted TSV tabs using display cells in both scanners", function()
+    api.nvim_win_set_buf(0, buf)
+    vim.bo[buf].tabstop = 8
+    local field = '"a\tb"'
+    local expected = vim.fn.strdisplaywidth(field)
+    api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn["repeat"]({ field .. "\tx" }, 8192))
+    for _, workers in ipairs({ 0, 2 }) do
+      local opts = config.get({ parser = { delimiter = "\t", workers = workers } })
+      local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', "\t"))
+      metrics:compute_buffer()
+      metrics:flush()
+      local width = metrics:column_width(1)
+      local segment = metrics:_segments(1)[0].display_width
+      metrics:dispose()
+      assert.equals(expected, width)
+      assert.equals(expected, segment)
+    end
+  end)
+
+  it("recomputes earlier rows when ambiwidth changes during initial attach", function()
+    local csvview = require("csvview")
+    local scheduler = require("csvview.scheduler")
+    vim.o.fillchars = ""
+    vim.o.listchars = ""
+    vim.o.ambiwidth = "single"
+    api.nvim_win_set_buf(0, buf)
+    local lines = vim.fn["repeat"]({ "a,x" }, 128)
+    lines[1] = "ΩΩΩ,x"
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    -- Force a yield after the first row independently of machine speed.
+    local run = scheduler.run
+    scheduler.run = function(task, opts)
+      opts.budget_ns = 1
+      return run(task, opts)
+    end
+    local ok, err = pcall(csvview.enable, buf, { parser = { delimiter = ",", workers = 0, async_chunksize = 1 } })
+    scheduler.run = run
+    assert(ok, err)
+    assert.is_false(csvview.is_enabled(buf))
+    vim.o.ambiwidth = "double"
+    api.nvim_exec_autocmds("OptionSet", { pattern = "ambiwidth" })
+    assert(vim.wait(2000, function()
+      return csvview.is_enabled(buf)
+    end))
+    local width = require("csvview.view").get(buf).metrics:column_width(1)
+    csvview.disable(buf)
+    assert.equals(vim.fn.strdisplaywidth("ΩΩΩ"), width)
+  end)
+
   it("invalidates segment cache and recomputes active view on ambiwidth OptionSet", function()
     local csvview = require("csvview")
     local views = require("csvview.view")

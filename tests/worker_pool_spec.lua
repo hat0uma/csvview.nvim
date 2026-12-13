@@ -28,6 +28,35 @@ describe("worker pool", function()
     end
   end
 
+  it("cleans up when new_thread returns nil after a successful start", function()
+    local original = vim.uv.new_thread
+    local calls, freed = 0, 0
+    vim.uv.new_thread = function(...)
+      calls = calls + 1
+      if calls == 2 then
+        return nil, "resource unavailable", "EAGAIN"
+      end
+      return original(...)
+    end
+    local ok, pool = pcall(WorkerPool.new, {
+      workers = 2,
+      job_cdef = TEST_JOB_CDEF,
+      job_type = "CsvViewTestPoolJob",
+      worker_factory = test_factory,
+      on_slot_free = function()
+        freed = freed + 1
+      end,
+    })
+    vim.uv.new_thread = original
+    if ok and pool then
+      pool:shutdown()
+    end
+    assert.is_true(ok)
+    assert.equals(2, calls)
+    assert.is_nil(pool)
+    assert.equals(2, freed)
+  end)
+
   for _, backend in ipairs({ "uv", "win32", "posix" }) do
     if Semaphore.has_backend(backend) then
       it("dispatches jobs in parallel across multiple workers (" .. backend .. " backend)", function()

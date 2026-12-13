@@ -345,7 +345,7 @@ function Parser:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, w
         else
           in_quote = not in_quote
         end
-      elseif class == CLS_WIDE then
+      elseif class == CLS_WIDE or (class == CLS_DELIM and (line_ptr[i] < 0x20 or line_ptr[i] >= 0x7F)) then
         wide = true
       end
       i = i + 1

@@ -359,7 +359,7 @@ function M.create_handler(ffi_t)
             i = i + 1
           end
         else
-          if char_class == CLS_WIDE then
+          if char_class == CLS_WIDE or data[i] < 0x20 or data[i] >= 0x7F then
             has_non_ascii = true
           end
           i = i + 1

@@ -288,7 +288,7 @@ function M.new(opts)
         on_slot_init(slot)
       end
 
-      self._threads[slot_id + 1] = uv.new_thread(
+      local thread, err = uv.new_thread(
         pool_worker_main,
         ptr_to_bytes((ctrls + slot_id) --[[@as ffi.cdata*]]),
         config_bytes,
@@ -297,6 +297,10 @@ function M.new(opts)
         slot_done_sem:export(),
         any_done_handle
       )
+      if not thread then
+        error(err or "failed to create worker thread")
+      end
+      self._threads[slot_id + 1] = thread
       created = slot_id + 1
     end
   end)

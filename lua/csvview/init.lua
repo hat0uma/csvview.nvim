@@ -80,7 +80,7 @@ function M.enable(bufnr, user_opts)
   end
   local opts = config.get(user_opts)
   if pending_attach[bufnr] then
-    pending_attach[bufnr]()
+    pending_attach[bufnr].cancel()
   end
 
   local quote_char = util.resolve_quote_char(opts)
@@ -116,7 +116,7 @@ function M.enable(bufnr, user_opts)
   local view = CsvView:new(bufnr, metrics, opts, header_lnum, function() -- on detach
     on_detach()
   end, delimiter)
-  local cancel_attach
+  local pending = { metrics = metrics }
   local update_pending = false
   local min_edit_first ---@type integer?
   local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
@@ -171,7 +171,7 @@ function M.enable(bufnr, user_opts)
       bytes_row_delta = new_rows - old_rows
     end,
     on_lines = function(_, _, changedtick, first, last, last_updated)
-      if pending_attach[bufnr] == cancel_attach then
+      if pending_attach[bufnr] == pending then
         if changedtick ~= vim.NIL then
           metrics:update(first, last, last_updated)
         end
@@ -237,7 +237,7 @@ function M.enable(bufnr, user_opts)
       end
     end,
     on_reload = function()
-      if pending_attach[bufnr] == cancel_attach then
+      if pending_attach[bufnr] == pending then
         return metrics:compute_buffer()
       end
       -- Clear and recompute metrics when buffer is reloaded
@@ -260,13 +260,13 @@ function M.enable(bufnr, user_opts)
 
   local orig_syntax = vim.bo[bufnr].syntax
 
-  cancel_attach = function()
+  pending.cancel = function()
     pending_attach[bufnr] = nil
     detach_bufevent_handle()
     metrics:dispose()
     vim.b[bufnr].csvview_info = nil
   end
-  pending_attach[bufnr] = cancel_attach
+  pending_attach[bufnr] = pending
 
   -- Register detach callback
   on_detach = function()
@@ -284,11 +284,11 @@ function M.enable(bufnr, user_opts)
 
   -- Calculate metrics and attach view.
   local function attach_view(err)
-    if pending_attach[bufnr] ~= cancel_attach or err == "cancelled" then
+    if pending_attach[bufnr] ~= pending or err == "cancelled" then
       return
     end
     if err then
-      cancel_attach()
+      pending.cancel()
       vim.notify("csvview: failed to compute metrics: " .. err, vim.log.levels.ERROR)
       return
     end
@@ -321,7 +321,7 @@ function M.disable(bufnr)
 
   bufnr = util.resolve_bufnr(bufnr)
   if pending_attach[bufnr] then
-    pending_attach[bufnr]()
+    pending_attach[bufnr].cancel()
   elseif M.is_enabled(bufnr) then
     views.detach(bufnr)
   else
@@ -429,6 +429,10 @@ function M.setup(opts)
       pattern = { "ambiwidth", "isprint", "emoji" },
       callback = function()
         width_mod.reset()
+        -- As on reload, restart the scan while retaining its original attach callback.
+        for _, pending in pairs(pending_attach) do
+          pending.metrics:compute_buffer()
+        end
         for _, bufnr in ipairs(vim.tbl_keys(views._views)) do
           local view = views.get(bufnr)
           if view then
@@ -468,7 +472,7 @@ function M.setup(opts)
         if view then
           views.detach(bufnr)
         elseif pending_attach[bufnr] then
-          pending_attach[bufnr]()
+          pending_attach[bufnr].cancel()
         end
       end,
     },
