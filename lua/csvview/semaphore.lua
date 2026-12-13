@@ -330,7 +330,10 @@ local function posix_worker_factory(worker_ffi)
         pollfd[0].fd = self._read_fd
         pollfd[0].events = 1
         pollfd[0].revents = 0
-        local poll_res = worker_C.poll(pollfd, 1, 0)
+        local poll_res
+        repeat
+          poll_res = worker_C.poll(pollfd, 1, 0)
+        until poll_res >= 0 or worker_ffi.errno() ~= 4
         if poll_res > 0 and worker_band(pollfd[0].revents, 1) ~= 0 then
           local read_res
           repeat
@@ -404,7 +407,10 @@ function PosixSemaphore:trywait()
   end
   local pollfd = self._pollfd
   pollfd[0].revents = 0
-  local poll_res = C.poll(pollfd, 1, 0)
+  local poll_res
+  repeat
+    poll_res = C.poll(pollfd, 1, 0)
+  until poll_res >= 0 or ffi.errno() ~= EINTR
   if poll_res > 0 and band(pollfd[0].revents, POLLIN) ~= 0 then
     return retry_io(C.read, read_fd, self._token_buf) == 1
   end
