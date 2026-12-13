@@ -154,6 +154,8 @@ function M.enable(bufnr, user_opts)
     on_detach()
   end, delimiter)
   local pending = { view = view }
+
+  -- Register buffer-update events.
   local observer = BufObserver.new(view)
   local detach_bufevent_handle = util.buf_attach(bufnr, {
     on_bytes = observer.on_bytes,
@@ -163,8 +165,10 @@ function M.enable(bufnr, user_opts)
           metrics:update(first, last, last_updated)
         end
       elseif changedtick == vim.NIL then
+        -- Handle update preview with inccommand
         observer.preview()
       else
+        -- Handle normal buffer update events
         observer.on_lines(changedtick, first, last, last_updated)
       end
     end,

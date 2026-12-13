@@ -69,8 +69,12 @@ function M.new(view)
   ---@param last integer
   ---@param updated integer
   local function invalidate(tick, first, last, updated)
-    -- Neovim has no shared event ID. Treat on_bytes as a hint only when
-    -- the preceding tick and row delta agree with this on_lines event.
+    -- Assumption for this optimization: current Neovim Lua buf_attach
+    -- callbacks report on_bytes before on_lines, with the previous tick
+    -- followed by the incremented tick. Also require a matching row delta
+    -- before treating the extmark splice as already applied. The API does
+    -- not provide a shared event ID, so this is only a hint; any mismatch
+    -- takes the conservative deferred-clear path below.
     local delta = updated - last
     local applied = bytes_tick == tick - 1 and bytes_row_delta == delta
     bytes_tick, bytes_row_delta = nil, nil
@@ -85,7 +89,7 @@ function M.new(view)
       deferred_first = math.min(deferred_first, first + 1)
       deferred_last = math.max(deferred_last, invalid_end)
     elseif defer then
-      -- Undo/redo and joins can deliver on_lines before extmarks have moved.
+      -- Undo/redo and joins can report line changes before applying all extmark splices.
       deferred_first, deferred_last = first + 1, invalid_end
       vim.schedule(flush_deferred)
     end
@@ -98,10 +102,14 @@ function M.new(view)
   end
 
   function observer.preview()
+    -- Temporarily disable tabular view when updates are made with `inccommand`
     bytes_tick, bytes_row_delta = nil, nil
     view:clear()
     view:lock()
-    -- Cancelling an inccommand preview produces no final on_lines event.
+
+    -- Resume table view when `inccommand` ends
+    -- NOTE: A normal buffer update event occurs if the preview changes are accepted,
+    -- but if canceled, no buffer update event occurs, so unlock on CmdlineLeave event
     vim.api.nvim_create_autocmd("CmdlineLeave", {
       callback = function()
         if views.get(bufnr) == view then
