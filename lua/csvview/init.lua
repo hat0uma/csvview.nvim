@@ -59,6 +59,42 @@ local function reapply(bufnr, view, opts)
   sticky_columns.redraw()
 end
 
+--- Restart a full scan without detaching the view.
+---@param bufnr integer
+---@param reason "reload"|"options"
+local function reload_buffer(bufnr, reason)
+  local pending = pending_attach[bufnr]
+  if pending then
+    -- Keep the original attach callback. Only option changes affect delimiter padding.
+    if reason == "options" then
+      pending.view:clear()
+    end
+    pending.view.metrics:compute_buffer()
+    return
+  end
+  local view = views.get(bufnr)
+  if not view then
+    return
+  end
+  view:clear()
+  view:lock()
+  view.metrics:compute_buffer(function(err)
+    if views.get(bufnr) ~= view or err == "cancelled" then
+      return
+    elseif err then
+      vim.notify("csvview: failed to recompute metrics: " .. err, vim.log.levels.ERROR)
+      M.disable(bufnr)
+      return
+    end
+    view:unlock()
+    vim.b[bufnr].csvview_refresh_requested = true
+    if reason == "options" then
+      sticky_header.redraw()
+      sticky_columns.redraw()
+    end
+  end)
+end
+
 --- enable csv table view
 ---
 --- On a buffer that is already enabled, `opts` is applied to it instead: the
@@ -237,24 +273,7 @@ function M.enable(bufnr, user_opts)
       end
     end,
     on_reload = function()
-      if pending_attach[bufnr] == pending then
-        return metrics:compute_buffer()
-      end
-      -- Clear and recompute metrics when buffer is reloaded
-      view:clear()
-      view:lock()
-      metrics:compute_buffer(function(err)
-        if err == "cancelled" then
-          return
-        elseif err then
-          vim.notify("csvview: failed to compute metrics: " .. err, vim.log.levels.ERROR)
-          M.disable(bufnr)
-          return
-        end
-
-        view:unlock()
-        vim.b[bufnr].csvview_refresh_requested = true
-      end)
+      reload_buffer(bufnr, "reload")
     end,
   })
 
@@ -341,37 +360,6 @@ function M.toggle(bufnr, opts)
   end
 end
 
---- Recalculate field widths and refresh delimiter padding after a display option changes.
----@param bufnr integer
-local function recompute_widths(bufnr)
-  local pending = pending_attach[bufnr]
-  if pending then
-    -- As on reload, keep the original attach callback.
-    pending.view:clear()
-    pending.view.metrics:compute_buffer()
-    return
-  end
-  local view = views.get(bufnr)
-  if not view then
-    return
-  end
-  view:clear()
-  view:lock()
-  view.metrics:compute_buffer(function(err)
-    if views.get(bufnr) ~= view or err == "cancelled" then
-      return
-    elseif err then
-      vim.notify("csvview: failed to recompute metrics: " .. err, vim.log.levels.ERROR)
-      M.disable(bufnr)
-      return
-    end
-    view:unlock()
-    vim.b[bufnr].csvview_refresh_requested = true
-    sticky_header.redraw()
-    sticky_columns.redraw()
-  end)
-end
-
 --- Register autocmds
 ---@param autocmds { event: vim.api.keyset.events|vim.api.keyset.events[], pattern?: string|string[], callback: fun(args: vim.api.keyset.create_autocmd.callback_args) }[]
 ---@param group string|integer
@@ -448,7 +436,7 @@ function M.setup(opts)
       pattern = { "tabstop", "vartabstop" },
       callback = function()
         if vim.v.option_command ~= "setglobal" then
-          recompute_widths(vim.api.nvim_get_current_buf())
+          reload_buffer(vim.api.nvim_get_current_buf(), "options")
         end
       end,
     },
@@ -458,10 +446,10 @@ function M.setup(opts)
       callback = function()
         width_mod.reset()
         for _, bufnr in ipairs(vim.tbl_keys(pending_attach)) do
-          recompute_widths(bufnr)
+          reload_buffer(bufnr, "options")
         end
         for _, bufnr in ipairs(vim.tbl_keys(views._views)) do
-          recompute_widths(bufnr)
+          reload_buffer(bufnr, "options")
         end
       end,
     },
