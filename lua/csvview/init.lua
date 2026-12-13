@@ -116,7 +116,7 @@ function M.enable(bufnr, user_opts)
   local view = CsvView:new(bufnr, metrics, opts, header_lnum, function() -- on detach
     on_detach()
   end, delimiter)
-  local pending = { metrics = metrics }
+  local pending = { view = view }
   local update_pending = false
   local min_edit_first ---@type integer?
   local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
@@ -341,6 +341,37 @@ function M.toggle(bufnr, opts)
   end
 end
 
+--- Recalculate field widths and refresh delimiter padding after a display option changes.
+---@param bufnr integer
+local function recompute_widths(bufnr)
+  local pending = pending_attach[bufnr]
+  if pending then
+    -- As on reload, keep the original attach callback.
+    pending.view:clear()
+    pending.view.metrics:compute_buffer()
+    return
+  end
+  local view = views.get(bufnr)
+  if not view then
+    return
+  end
+  view:clear()
+  view:lock()
+  view.metrics:compute_buffer(function(err)
+    if views.get(bufnr) ~= view or err == "cancelled" then
+      return
+    elseif err then
+      vim.notify("csvview: failed to recompute metrics: " .. err, vim.log.levels.ERROR)
+      M.disable(bufnr)
+      return
+    end
+    view:unlock()
+    vim.b[bufnr].csvview_refresh_requested = true
+    sticky_header.redraw()
+    sticky_columns.redraw()
+  end)
+end
+
 --- Register autocmds
 ---@param autocmds { event: vim.api.keyset.events|vim.api.keyset.events[], pattern?: string|string[], callback: fun(args: vim.api.keyset.create_autocmd.callback_args) }[]
 ---@param group string|integer
@@ -416,11 +447,8 @@ function M.setup(opts)
       event = "OptionSet",
       pattern = { "tabstop", "vartabstop" },
       callback = function()
-        local view = views.get(0)
-        if view and view:has_tab_delimiter() then
-          view:clear()
-          sticky_header.redraw()
-          sticky_columns.redraw()
+        if vim.v.option_command ~= "setglobal" then
+          recompute_widths(vim.api.nvim_get_current_buf())
         end
       end,
     },
@@ -429,29 +457,11 @@ function M.setup(opts)
       pattern = { "ambiwidth", "isprint", "emoji" },
       callback = function()
         width_mod.reset()
-        -- As on reload, restart the scan while retaining its original attach callback.
-        for _, pending in pairs(pending_attach) do
-          pending.metrics:compute_buffer()
+        for _, bufnr in ipairs(vim.tbl_keys(pending_attach)) do
+          recompute_widths(bufnr)
         end
         for _, bufnr in ipairs(vim.tbl_keys(views._views)) do
-          local view = views.get(bufnr)
-          if view then
-            view:clear()
-            view:lock()
-            view.metrics:compute_buffer(function(err)
-              if views.get(bufnr) ~= view or err == "cancelled" then
-                return
-              elseif err then
-                vim.notify("csvview: failed to recompute metrics: " .. err, vim.log.levels.ERROR)
-                M.disable(bufnr)
-                return
-              end
-              view:unlock()
-              vim.b[bufnr].csvview_refresh_requested = true
-              sticky_header.redraw()
-              sticky_columns.redraw()
-            end)
-          end
+          recompute_widths(bufnr)
         end
       end,
     },

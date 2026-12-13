@@ -303,6 +303,40 @@ describe("csvview", function()
       assert.are.same("      2│ab     │longval  ", actual2_after[3])
     end)
 
+    it("updates quoted TSV tab padding only in the buffer whose tabstop changed", function()
+      local win = vim.api.nvim_get_current_win()
+      for i = 1, 2 do
+        if i == 2 then
+          vim.cmd("vsplit")
+          extra_wins[1] = vim.api.nvim_get_current_win()
+        end
+        local buf = vim.api.nvim_create_buf(false, true)
+        bufs[i] = buf
+        vim.api.nvim_win_set_buf(0, buf)
+        vim.bo[buf].tabstop = 8
+        vim.bo[buf].vartabstop = ""
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '"a\tb"\tx', "a\ty" })
+        csvview.enable(buf, {
+          parser = { delimiter = "\t" },
+          view = { display_mode = "border", spacing = 2, min_column_width = 5, header_lnum = false },
+        })
+      end
+      assert(vim.wait(2000, function()
+        return csvview.is_enabled(bufs[1]) and csvview.is_enabled(bufs[2])
+      end))
+      vim.api.nvim_set_current_win(win)
+      vim.cmd("redraw!")
+      local function second_row(buf)
+        return testutil.get_lines_with_extmarks(buf, ns)[2]
+      end
+      assert.equals("a           │y      ", second_row(bufs[1]))
+      vim.bo[bufs[1]].tabstop = 4
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "tabstop" })
+      vim.cmd("redraw!")
+      assert.equals("a       │y      ", second_row(bufs[1]))
+      assert.equals("a           │y      ", second_row(bufs[2]))
+    end)
+
     it("re-renders all enabled buffers when ambiwidth OptionSet fires", function()
       vim.o.fillchars = ""
       vim.o.listchars = ""

@@ -549,16 +549,9 @@ describe("differential parser verification", function()
     end
   end)
 
-  it("recomputes earlier rows when ambiwidth changes during initial attach", function()
+  local function enable_pending()
     local csvview = require("csvview")
     local scheduler = require("csvview.scheduler")
-    vim.o.fillchars = ""
-    vim.o.listchars = ""
-    vim.o.ambiwidth = "single"
-    api.nvim_win_set_buf(0, buf)
-    local lines = vim.fn["repeat"]({ "a,x" }, 128)
-    lines[1] = "ΩΩΩ,x"
-    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     -- Force a yield after the first row independently of machine speed.
     local run = scheduler.run
     scheduler.run = function(task, opts)
@@ -569,6 +562,48 @@ describe("differential parser verification", function()
     scheduler.run = run
     assert(ok, err)
     assert.is_false(csvview.is_enabled(buf))
+  end
+
+  it("remeasures tabs during attach and after local tab option changes", function()
+    local csvview = require("csvview")
+    local views = require("csvview.view")
+    api.nvim_win_set_buf(0, buf)
+    vim.bo[buf].tabstop = 8
+    vim.bo[buf].vartabstop = ""
+    local field = '"a\tb"'
+    local lines = vim.fn["repeat"]({ "a,x" }, 128)
+    lines[1] = field .. ",x"
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    enable_pending()
+    vim.bo[buf].tabstop = 4
+    api.nvim_exec_autocmds("OptionSet", { pattern = "tabstop" })
+    assert(vim.wait(2000, function()
+      return csvview.is_enabled(buf)
+    end))
+    local metrics = assert(views.get(buf)).metrics
+    local function check_width()
+      metrics:flush()
+      local expected = vim.fn.strdisplaywidth(field)
+      assert.equals(expected, metrics:column_width(1))
+      assert.equals(expected, metrics:_segments(1)[0].display_width)
+    end
+    check_width()
+    vim.bo[buf].vartabstop = "12"
+    api.nvim_exec_autocmds("OptionSet", { pattern = "vartabstop" })
+    check_width()
+    csvview.disable(buf)
+  end)
+
+  it("recomputes earlier rows when ambiwidth changes during initial attach", function()
+    local csvview = require("csvview")
+    vim.o.fillchars = ""
+    vim.o.listchars = ""
+    vim.o.ambiwidth = "single"
+    api.nvim_win_set_buf(0, buf)
+    local lines = vim.fn["repeat"]({ "a,x" }, 128)
+    lines[1] = "ΩΩΩ,x"
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    enable_pending()
     vim.o.ambiwidth = "double"
     api.nvim_exec_autocmds("OptionSet", { pattern = "ambiwidth" })
     assert(vim.wait(2000, function()
