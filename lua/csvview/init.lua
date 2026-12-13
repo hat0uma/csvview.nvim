@@ -1,5 +1,6 @@
 local M = {}
 
+local BufObserver = require("csvview.buf_observer")
 local CsvView = require("csvview.view").View
 local sticky_columns = require("csvview.sticky_columns")
 local sticky_header = require("csvview.sticky_header")
@@ -153,123 +154,18 @@ function M.enable(bufnr, user_opts)
     on_detach()
   end, delimiter)
   local pending = { view = view }
-  local update_pending = false
-  local min_edit_first ---@type integer?
-  local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
-  -- Lines whose invalidation waits for extmark splices; both set or both nil.
-  local deferred_first ---@type integer?
-  local deferred_last ---@type integer?
-
-  local function resume_view()
-    view:unlock()
-    if not vim.b[bufnr].csvview_refresh_requested and vim.api.nvim_win_get_buf(0) == bufnr then
-      view:render_window(vim.api.nvim_get_current_win(), vim.fn.line("w0"), vim.fn.line("w$"))
-    end
-  end
-
-  ---@param err? string
-  ---@param flags CsvView.Metrics.UpdateFlags
-  local function on_update_end(err, flags)
-    update_pending = false
-    -- on_lines records the edit before starting the update that calls back here.
-    local edited_from = min_edit_first --[[@as integer]]
-    min_edit_first = nil
-    if err == "cancelled" then
-      return
-    elseif err then
-      vim.notify("csvview: failed to update metrics: " .. err, vim.log.levels.ERROR)
-      M.disable(bufnr)
-      return
-    end
-
-    if flags.widths_changed or (view.header_lnum and edited_from < view.header_lnum) then
-      vim.b[bufnr].csvview_refresh_requested = true
-    else
-      for _, range in ipairs(flags.changed) do
-        if deferred_first and deferred_last then
-          deferred_first = math.min(deferred_first, range.s)
-          deferred_last = math.max(deferred_last, range.e)
-        else
-          view:invalidate_range(range.s, range.e)
-        end
-      end
-    end
-    if not deferred_first then
-      resume_view()
-    end
-  end
-
-  -- Register buffer-update events.
+  local observer = BufObserver.new(view)
   local detach_bufevent_handle = util.buf_attach(bufnr, {
-    on_bytes = function(_, _, tick, row, col, _, old_rows, old_cols, _, new_rows)
-      bytes_tick, bytes_end_row = tick, row + old_rows
-      bytes_end_col = old_cols + (old_rows == 0 and col or 0)
-      bytes_row_delta = new_rows - old_rows
-    end,
+    on_bytes = observer.on_bytes,
     on_lines = function(_, _, changedtick, first, last, last_updated)
       if pending_attach[bufnr] == pending then
         if changedtick ~= vim.NIL then
           metrics:update(first, last, last_updated)
         end
       elseif changedtick == vim.NIL then
-        -- Handle update preview with inccommand
-        -- Temporarily disable tabular view when updates are made with `inccommand`
-        bytes_tick, bytes_row_delta = nil, nil
-        view:clear()
-        view:lock()
-
-        -- Resume table view when `inccommand` ends
-        -- NOTE: A normal buffer update event occurs if the preview changes are accepted,
-        -- but if canceled, no buffer update event occurs, so unlock on CmdlineLeave event
-        vim.api.nvim_create_autocmd("CmdlineLeave", {
-          callback = function()
-            if views.get(bufnr) == view then
-              view:unlock()
-              vim.b[bufnr].csvview_refresh_requested = true
-            end
-          end,
-          once = true,
-        })
+        observer.preview()
       else
-        -- Handle normal buffer update events
-        view:lock()
-        -- Assumption for this optimization: current Neovim Lua buf_attach
-        -- callbacks report on_bytes before on_lines, with the previous tick
-        -- followed by the incremented tick. Also require a matching row delta
-        -- before treating the extmark splice as already applied. The API does
-        -- not provide a shared event ID, so this is only a hint; any mismatch
-        -- takes the conservative deferred-clear path below.
-        local splice_applied = bytes_tick == changedtick - 1 and bytes_row_delta == last_updated - last
-        bytes_tick, bytes_row_delta = nil, nil
-        local at_column_zero = not splice_applied or (bytes_end_row == last and bytes_end_col == 0)
-        local defer_clear = deferred_first ~= nil or not splice_applied
-        local invalid_end = view:on_lines(first, last, last_updated, at_column_zero, defer_clear)
-        if deferred_first and deferred_last then
-          local delta = last_updated - last
-          if deferred_last > last then
-            deferred_last = deferred_last + delta
-          end
-          deferred_first = math.min(deferred_first, first + 1)
-          deferred_last = math.max(deferred_last, invalid_end)
-        elseif defer_clear then
-          -- Undo/redo and joins can report line changes before applying all extmark splices.
-          deferred_first, deferred_last = first + 1, invalid_end
-          vim.schedule(function()
-            local start_line, end_line = deferred_first, deferred_last
-            deferred_first, deferred_last = nil, nil
-            bytes_tick, bytes_row_delta = nil, nil
-            if start_line and end_line and views.get(bufnr) == view then
-              view:invalidate_range(start_line, end_line)
-              if not metrics:is_dirty() then
-                resume_view()
-              end
-            end
-          end)
-        end
-        min_edit_first = math.min(min_edit_first or first, first)
-        local callback = not update_pending and on_update_end or nil
-        update_pending = true
-        metrics:update(first, last, last_updated, callback)
+        observer.on_lines(changedtick, first, last, last_updated)
       end
     end,
     on_reload = function()
