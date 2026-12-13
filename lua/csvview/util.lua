@@ -75,14 +75,15 @@ end
 ---@param callbacks vim.api.keyset.buf_attach
 ---@return fun() detach_bufevent
 function M.buf_attach(bufnr, callbacks)
-  local detached = false
+  local disposed = false
+  local attached = false
   local function wrap_buf_attach_handler(cb)
     if not cb then
       return nil
     end
 
     return function(...)
-      if detached then
+      if disposed then
         return true -- detach
       end
 
@@ -91,12 +92,17 @@ function M.buf_attach(bufnr, callbacks)
   end
 
   local function attach_events()
-    vim.api.nvim_buf_attach(bufnr, false, {
+    attached = vim.api.nvim_buf_attach(bufnr, false, {
       on_lines = wrap_buf_attach_handler(callbacks.on_lines),
       on_bytes = wrap_buf_attach_handler(callbacks.on_bytes),
       on_changedtick = wrap_buf_attach_handler(callbacks.on_changedtick),
       on_reload = wrap_buf_attach_handler(callbacks.on_reload),
-      on_detach = wrap_buf_attach_handler(callbacks.on_detach),
+      on_detach = function(...)
+        attached = false
+        if not disposed and callbacks.on_detach then
+          return callbacks.on_detach(...)
+        end
+      end,
       preview = true, -- for inccommand
     })
   end
@@ -104,9 +110,13 @@ function M.buf_attach(bufnr, callbacks)
   -- Attach to buffer
   attach_events()
 
-  -- Re-register events on `:e`
+  -- :checktime keeps the subscription and sends on_reload after BufReadPost.
+  -- Only re-register if Neovim actually detached the previous listener.
   local buf_event_auid = vim.api.nvim_create_autocmd({ "BufReadPost" }, {
     callback = function()
+      if attached or disposed then
+        return
+      end
       attach_events()
       if callbacks.on_reload then
         callbacks.on_reload("reload", bufnr)
@@ -117,12 +127,12 @@ function M.buf_attach(bufnr, callbacks)
 
   -- detach
   return function()
-    if detached then
+    if disposed then
       return
     end
 
     vim.api.nvim_del_autocmd(buf_event_auid)
-    detached = true
+    disposed = true
   end
 end
 

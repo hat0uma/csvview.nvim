@@ -187,6 +187,48 @@ describe("csvview", function()
     end)
   end)
 
+  describe("file reload", function()
+    local path ---@type string
+    local buf ---@type integer
+
+    after_each(function()
+      if buf and vim.api.nvim_buf_is_valid(buf) then
+        if csvview.is_enabled(buf) then
+          csvview.disable(buf)
+        end
+        vim.api.nvim_buf_delete(buf, { force = true })
+      end
+      vim.fn.delete(path)
+    end)
+
+    it("realigns the existing view after an external file change and subsequent edits", function()
+      path = vim.fn.tempname() .. ".csv"
+      vim.fn.writefile({ "a,x", "short,y" }, path)
+      vim.cmd("edit " .. vim.fn.fnameescape(path))
+      buf = vim.api.nvim_get_current_buf()
+      vim.bo[buf].autoread = true
+      local ns = vim.api.nvim_get_namespaces()["csv_extmark"]
+      csvview.enable(buf, {
+        parser = { delimiter = "," },
+        view = { display_mode = "highlight", spacing = 2, min_column_width = 5, header_lnum = false },
+      })
+      local function check_row(expected)
+        assert(vim.wait(2000, function()
+          vim.cmd("redraw!")
+          return csvview.is_enabled(buf) and testutil.get_lines_with_extmarks(buf, ns)[1] == expected
+        end))
+      end
+      check_row("a      ,x      ")
+      local view = assert(require("csvview.view").get(buf))
+      vim.fn.writefile({ "a,x", "short,y", "longername,z" }, path)
+      vim.cmd("checktime " .. buf)
+      check_row("a           ,x      ")
+      assert.are.equal(view, require("csvview.view").get(buf))
+      vim.api.nvim_buf_set_lines(buf, 2, 3, false, {})
+      check_row("a      ,x      ")
+    end)
+  end)
+
   describe("multiple buffers enabled simultaneously", function()
     config.setup()
     csvview.setup()
