@@ -44,8 +44,15 @@ describe("inccommand", function()
   }) do
     it("keeps preview rows out of metrics and unlocks on " .. case.action, function()
       wait_for_view("n", false)
-      vim.rpcrequest(chan, "nvim_input", [[:%s/row/x\ry/]])
+      local count = [[return #vim.api.nvim_get_autocmds({ event = "CmdlineLeave" })]]
+      local before = eval(count)
+      vim.rpcrequest(chan, "nvim_input", [[:%s/row/x]])
       wait_for_view("c", true)
+      vim.rpcrequest(chan, "nvim_input", [[\ry/]])
+      assert(vim.wait(3000, function()
+        return eval("return vim.fn.getcmdline()") == [[%s/row/x\ry/]]
+      end))
+      assert.equals(before + 1, eval(count))
       local metrics = [[
         local m = require("csvview.view").get(vim.api.nvim_get_current_buf()).metrics
         return { m:row_count_logical(), m:column_width(1) }
@@ -53,6 +60,7 @@ describe("inccommand", function()
       assert.same({ 3, 3 }, eval(metrics))
       vim.rpcrequest(chan, "nvim_input", case.key)
       wait_for_view("n", false)
+      assert.equals(before, eval(count))
       assert.same(case.lines, eval("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"))
       assert.same({ #case.lines, case.width }, eval(metrics))
       assert.equals("", eval("return vim.v.errmsg"))

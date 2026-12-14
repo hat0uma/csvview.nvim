@@ -8,6 +8,7 @@ local M = {}
 function M.new(view)
   local bufnr, metrics = view.bufnr, view.metrics
   local observer = {}
+  local preview_pending = false
   local min_edit_first ---@type integer?
   local bytes_tick, bytes_end_row, bytes_end_col, bytes_row_delta
   -- Lines whose invalidation waits for extmark splices; both set or both nil.
@@ -15,6 +16,9 @@ function M.new(view)
   local deferred_last ---@type integer?
 
   local function resume_view()
+    if preview_pending then
+      return
+    end
     view:unlock()
     if not vim.b[bufnr].csvview_refresh_requested and vim.api.nvim_win_get_buf(0) == bufnr then
       view:render_window(vim.api.nvim_get_current_win(), vim.fn.line("w0"), vim.fn.line("w$"))
@@ -104,6 +108,10 @@ function M.new(view)
   function observer.preview()
     -- Temporarily disable tabular view when updates are made with `inccommand`
     bytes_tick, bytes_row_delta = nil, nil
+    if preview_pending then
+      return
+    end
+    preview_pending = true
     view:clear()
     view:lock()
 
@@ -112,9 +120,13 @@ function M.new(view)
     -- but if canceled, no buffer update event occurs, so unlock on CmdlineLeave event
     vim.api.nvim_create_autocmd("CmdlineLeave", {
       callback = function()
+        preview_pending = false
         if views.get(bufnr) == view then
-          view:unlock()
           vim.b[bufnr].csvview_refresh_requested = true
+          -- Otherwise the pending update or extmark flush will resume the view.
+          if not deferred_first and not metrics:is_dirty() then
+            resume_view()
+          end
         end
       end,
       once = true,
