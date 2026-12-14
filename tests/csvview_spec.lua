@@ -204,6 +204,9 @@ describe("csvview", function()
     it("realigns the existing view after an external file change and subsequent edits", function()
       path = vim.fn.tempname() .. ".csv"
       vim.fn.writefile({ "a,x", "short,y" }, path)
+      -- Make the second write visible to :checktime even on coarse filesystem clocks.
+      local earlier = os.time() - 10
+      assert(vim.uv.fs_utime(path, earlier, earlier))
       vim.cmd("edit " .. vim.fn.fnameescape(path))
       buf = vim.api.nvim_get_current_buf()
       vim.bo[buf].autoread = true
@@ -268,6 +271,19 @@ describe("csvview", function()
       vim.o.fillchars = saved_fillchars
       vim.o.listchars = saved_listchars
       vim.fn.setcellwidths(saved_cellwidths)
+    end)
+
+    it("uses the target buffer's filetype for delimiter lookup", function()
+      local csv = vim.api.nvim_create_buf(false, true)
+      local tsv = vim.api.nvim_create_buf(false, true)
+      bufs = { csv, tsv }
+      vim.api.nvim_win_set_buf(0, csv)
+      vim.bo[csv].filetype = "csv"
+      vim.bo[tsv].filetype = "tsv"
+      vim.api.nvim_buf_set_lines(tsv, 0, -1, false, { "a\tb", "x\ty" })
+      csvview.enable(tsv)
+      assert.equals("\t", vim.b[tsv].csvview_info.delimiter.text)
+      assert.is_false(vim.b[tsv].csvview_info.delimiter.auto_detected)
     end)
 
     it("renders both buffers accurately when enabled concurrently with different options", function()
