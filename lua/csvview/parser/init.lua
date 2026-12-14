@@ -144,6 +144,7 @@ end
 ---@class CsvView.Parser
 ---@field reader CsvView.BufferReader
 ---@field _quote_byte integer
+---@field _quote_is_wide boolean
 ---@field _delim_first integer
 ---@field _delim_len integer
 ---@field _delim_ffi ffi.cdata*
@@ -179,6 +180,7 @@ function Parser.new(input, opts, quote_char, delimiter)
   return setmetatable({
     reader = buf_reader.new(input, not delim_has_nul),
     _quote_byte = quote_byte,
+    _quote_is_wide = lexer.is_wide_byte(quote_byte),
     _delim_first = delim_first,
     _delim_len = delim_len,
     _delim_ffi = delim_ffi,
@@ -340,6 +342,7 @@ function Parser:_scan_line_collect(line_ptr, line_len, from_memline, in_quote, w
       field_start, wide = i, false
     else
       if class == CLS_QUOTE then
+        wide = wide or self._quote_is_wide
         if in_quote and i + 1 < line_len and line_ptr[i + 1] == quote_byte then
           i = i + 1
         else

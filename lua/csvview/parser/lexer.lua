@@ -13,6 +13,13 @@ M.CLS_QUOTE = 2 -- quote byte (higher priority than delimiter when equal)
 M.CLS_WIDE = 3 -- control byte (< 0x20) or non-ASCII (>= 0x7F)
 M.CLS_END = 4 -- NUL line terminator (0x00)
 
+--- Syntax bytes such as quotes can also require display-width measurement.
+---@param byte integer
+---@return boolean
+function M.is_wide_byte(byte)
+  return byte < 0x20 or byte >= 0x7F
+end
+
 --- Populate a 256-entry byte classification table for single-byte `delim_byte` and `quote_byte`.
 --- Workers use a NUL sentinel. Length-delimited input can contain NUL as data,
 --- a delimiter or a quote. Quotes take precedence over delimiters.
@@ -28,7 +35,7 @@ function M.fill_cls(cls, delim_byte, quote_byte, nul_terminated)
       cls[byte] = M.CLS_QUOTE
     elseif byte == delim_byte then
       cls[byte] = M.CLS_DELIM
-    elseif byte < 0x20 or byte >= 0x7F then
+    elseif M.is_wide_byte(byte) then
       cls[byte] = M.CLS_WIDE
     else
       cls[byte] = M.CLS_ASCII

@@ -129,6 +129,7 @@ function M.create_handler(ffi_t)
 
   local cls = ffi_t.new("uint8_t[256]")
   local last_delim, last_quote = -1, -1
+  local quote_is_wide = false
 
   -- Reusable per-worker scratch buffers for scanned field widths and multiline line field counts.
   local widths_cap = 256
@@ -352,6 +353,7 @@ function M.create_handler(ffi_t)
         break
       elseif in_quote then
         if char_class == CLS_QUOTE then
+          has_non_ascii = has_non_ascii or quote_is_wide
           if data[i + 1] == quote_byte then
             i = i + 2
           else
@@ -375,6 +377,7 @@ function M.create_handler(ffi_t)
         field_start = i
         has_non_ascii = false
       elseif char_class == CLS_QUOTE then
+        has_non_ascii = has_non_ascii or quote_is_wide
         in_quote = true
         i = i + 1
       else
@@ -476,6 +479,7 @@ function M.create_handler(ffi_t)
     local delim_byte, quote_byte = job.delim, job.quote
     if delim_byte ~= last_delim or quote_byte ~= last_quote then
       fill_cls(cls, delim_byte, quote_byte, true)
+      quote_is_wide = lexer.is_wide_byte(quote_byte)
       last_delim, last_quote = delim_byte, quote_byte
     end
 

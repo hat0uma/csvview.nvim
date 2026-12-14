@@ -530,15 +530,14 @@ describe("differential parser verification", function()
     end
   end)
 
-  it("measures quoted TSV tabs using display cells in both scanners", function()
+  local function check_field_width(field, quote, delimiter)
     api.nvim_win_set_buf(0, buf)
     vim.bo[buf].tabstop = 8
-    local field = '"a\tb"'
     local expected = vim.fn.strdisplaywidth(field)
-    api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn["repeat"]({ field .. "\tx" }, 8192))
+    api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn["repeat"]({ field .. delimiter .. "x" }, 8192))
     for _, workers in ipairs({ 0, 2 }) do
-      local opts = config.get({ parser = { delimiter = "\t", workers = workers } })
-      local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, '"', "\t"))
+      local opts = config.get({ parser = { delimiter = delimiter, quote_char = quote, workers = workers } })
+      local metrics = Metrics:new(buf, opts, Parser.new(buf, opts.parser, quote, delimiter))
       metrics:compute_buffer()
       metrics:flush()
       local width = metrics:column_width(1)
@@ -546,6 +545,17 @@ describe("differential parser verification", function()
       metrics:dispose()
       assert.equals(expected, width)
       assert.equals(expected, segment)
+    end
+  end
+
+  it("measures quoted TSV tabs using display cells in both scanners", function()
+    check_field_width('"a\tb"', '"', "\t")
+  end)
+
+  it("measures control-byte quotes and escaped quotes in both scanners", function()
+    for _, quote in ipairs({ "\t", "\1", "\127" }) do
+      check_field_width(quote .. "a" .. quote, quote, ",")
+      check_field_width(quote .. "a" .. quote .. quote .. ",b" .. quote, quote, ",")
     end
   end)
 
