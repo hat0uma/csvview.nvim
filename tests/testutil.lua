@@ -12,10 +12,10 @@ function M.get_lines_with_extmarks(bufnr, ns)
   for _, extmark in ipairs(extmarks) do
     local row = extmark[2] --- @type integer
     local col = extmark[3] --- @type integer
-    local details = extmark[4] --- @type vim.api.keyset.extmark_details
+    local details = assert(extmark[4])
     local lnum = row + 1
     if details.virt_text_pos == "inline" then
-      for _, virt_text in pairs(details.virt_text) do
+      for _, virt_text in pairs(details.virt_text or {}) do
         col_offset[lnum] = col_offset[lnum] or 0
         local prefix = lines[lnum]:sub(0, col + col_offset[lnum])
         local suffix = lines[lnum]:sub(col + col_offset[lnum] + 1)
@@ -23,7 +23,7 @@ function M.get_lines_with_extmarks(bufnr, ns)
         col_offset[lnum] = col_offset[lnum] + #virt_text[1]
       end
     elseif details.virt_text_pos == "overlay" then
-      local virt_text = details.virt_text[1][1]
+      local virt_text = assert(details.virt_text)[1][1]
       col_offset[lnum] = col_offset[lnum] or 0
       local prefix = lines[lnum]:sub(1, col + col_offset[lnum])
       local suffix = lines[lnum]:sub(col + col_offset[lnum] + 1 + vim.fn.strdisplaywidth(virt_text))
@@ -31,12 +31,12 @@ function M.get_lines_with_extmarks(bufnr, ns)
       col_offset[lnum] = col_offset[lnum] + #virt_text - vim.fn.strdisplaywidth(virt_text)
     elseif details.conceal ~= nil then
       local conceal = details.conceal
-      local end_col = details.end_col
+      local end_col = assert(details.end_col)
       col_offset[lnum] = col_offset[lnum] or 0
       local prefix = lines[lnum]:sub(1, col + col_offset[lnum])
       local suffix = lines[lnum]:sub(end_col + col_offset[lnum] + 1)
       lines[lnum] = prefix .. conceal .. suffix
-      col_offset[lnum] = col_offset[lnum] + #conceal - (end_col - col)
+      col_offset[lnum] = col_offset[lnum] + #conceal - (end_col - col) --[[@as integer]]
     end
   end
 
@@ -44,10 +44,11 @@ function M.get_lines_with_extmarks(bufnr, ns)
 end
 
 ---@async
----@param thread thread
+---@param thread thread? the running coroutine, from `coroutine.running()`
 function M.yield_next_loop(thread)
+  local co = assert(thread, "yield_next_loop must run inside a coroutine")
   vim.schedule(function()
-    coroutine.resume(thread)
+    coroutine.resume(co)
   end)
   coroutine.yield()
 end

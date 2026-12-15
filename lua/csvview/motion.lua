@@ -1,4 +1,5 @@
 --- CSV motions over explicit coordinates and already-computed metrics.
+local Store = require("csvview.store")
 local query = require("csvview.query")
 
 local M = {}
@@ -100,7 +101,7 @@ local function cursor_info(metrics, bufnr, lnum, byte_col)
   if not kind or not row_idx then
     return
   end
-  if kind == query.KIND.COMMENT then
+  if kind == Store.COMMENT then
     return { kind = "comment", pos = { row_idx } }
   end
   if count == 0 then

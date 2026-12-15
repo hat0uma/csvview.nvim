@@ -31,7 +31,10 @@ local function create_test(delimiter)
   local cases = {
     {
       name = "selects the current field without delimiter",
-      cursor = { row = 2, col = string.find(lines[2], "M") }, ---@diagnostic disable-line
+      cursor = {
+        row = 2,
+        col = (string.find(lines[2], "M")) --[[@as integer]],
+      },
       opts = { include_delimiter = false },
       expected = "XUMMW7737A",
     },
@@ -81,7 +84,7 @@ describe("textobject", function()
   ---@param cases CsvView.TextObjectCase[]
   local function run(opts, lines, cases)
     for _, case in ipairs(cases) do
-      it(string.format("(delimiter=%s) field %s", opts.parser.delimiter, case.name), function()
+      it(string.format("(delimiter=%s) field %s", assert(opts.parser).delimiter, case.name), function()
         local bufnr = vim.api.nvim_create_buf(false, true)
         vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
         vim.api.nvim_win_set_buf(0, bufnr)

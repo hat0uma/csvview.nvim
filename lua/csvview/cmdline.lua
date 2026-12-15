@@ -18,20 +18,10 @@ local Cmdline = {}
 --- @param vars Csvview.Cmdline.Var[]? A list of option variables
 --- @return Csvview.Cmdline
 function Cmdline:new(vars)
-  local o = {}
-  o.vars = vars or {}
-
-  setmetatable(o, self)
   self.__index = self
+  ---@type Csvview.Cmdline
+  local o = setmetatable({ vars = vars or {} }, self)
   return o
-end
-
---- Add a new option variable to the parser
---- @param name string The name of the option
---- @param set Csvview.Cmdline.VarSetter A function to set the option value
---- @param candidates string[]? A list of completion candidates
-function Cmdline:add_var(name, set, candidates)
-  table.insert(self.vars, { name = name, set = set, candidates = candidates })
 end
 
 --- Parse command-line arguments and set the options
@@ -40,14 +30,14 @@ end
 ---@return table
 function Cmdline:parse(args, options)
   -- parse key=value pairs
-  local parsed_options = self:_parse_kvp(args)
+  local parsed_options = self._parse_kvp(args)
 
   -- set the options
   options = options or {}
   for _, var in ipairs(self.vars) do
     for _, parsed in ipairs(parsed_options) do
       if parsed.key == var.name then
-        local value = self:_unescape(parsed.value)
+        local value = self._unescape(parsed.value)
         var.set(options, value)
       end
     end
@@ -59,7 +49,7 @@ end
 --- Parse key=value pairs from the command-line arguments
 --- @param args string The command-line arguments to parse.
 --- @return {key: string, value: string}[]
-function Cmdline:_parse_kvp(args)
+function Cmdline._parse_kvp(args)
   local P = vim.lpeg.P
   local Cg = vim.lpeg.Cg
   local Ct = vim.lpeg.Ct
@@ -68,8 +58,9 @@ function Cmdline:_parse_kvp(args)
   local kv_sep = P("=")
 
   -- define key=value pair
-  local key = Cg((1 - (space + kv_sep)) ^ 1, "key")
-  local value = Cg((escaped_space + (1 - space)) ^ 1, "value")
+  local any = P(1)
+  local key = Cg((any - (space + kv_sep)) ^ 1, "key")
+  local value = Cg((escaped_space + (any - space)) ^ 1, "value")
   local pair = Ct(key * kv_sep * value)
   local pattern = Ct(pair * (space * pair) ^ 0)
 
@@ -79,7 +70,7 @@ end
 --- unescape delimiter
 ---@param value string
 ---@return string
-function Cmdline:_unescape(value)
+function Cmdline._unescape(value)
   return (
     value
       :gsub("\\t", "\t") -- tab
@@ -90,11 +81,9 @@ end
 --- Complete options for CsvView commands
 ---@param arg_lead string
 ---@param cmd_line string
----@param cursor_pos integer
+---@param _cursor_pos integer
 ---@return string[]
-function Cmdline:complete(arg_lead, cmd_line, cursor_pos)
-  -- print(arg_lead, cmd_line, cursor_pos)
-
+function Cmdline:complete(arg_lead, cmd_line, _cursor_pos)
   --- Check if the command line already has the key
   ---@param key string
   ---@return boolean

@@ -2,10 +2,17 @@ local util = require("csvview.util")
 local hrtime = vim.uv.hrtime
 
 ---@class CsvView.Scheduler.Task
----@field step fun(self: CsvView.Scheduler.Task, units: integer): boolean
+---@field step fun(self: CsvView.Scheduler.Task, units: integer, budget_ns?: number): boolean
 ---@field finish fun(self: CsvView.Scheduler.Task, err: string?)
+---@field with_context? fun(self: CsvView.Scheduler.Task, fn: fun(): boolean): boolean
 
 ---@class CsvView.Scheduler.Job
+---@field _task CsvView.Scheduler.Task
+---@field _granularity integer Units passed to each step()
+---@field _budget_ns number Time budget of one slice
+---@field _generation integer Bumped by wake(); stale slices compare against it
+---@field _active boolean
+---@field _flushing? boolean
 local Job = {}
 Job.__index = Job
 
@@ -24,14 +31,20 @@ function Job:cancel()
   end
 end
 
-function Job:_step_slice(generation)
-  local start = hrtime()
-  repeat
-    if self._task:step(self._granularity) then
-      return true
-    end
-  until not self._active or generation ~= self._generation or hrtime() - start >= self._budget_ns
-  return false
+function Job:_step_slice(generation, budget_ns)
+  local function run()
+    local start = hrtime()
+    repeat
+      if self._task:step(self._granularity, budget_ns) then
+        return true
+      end
+    until not self._active or generation ~= self._generation or hrtime() - start >= budget_ns
+    return false
+  end
+  if self._task.with_context then
+    return self._task:with_context(run)
+  end
+  return run()
 end
 
 function Job:_run_slice(generation)
@@ -39,12 +52,12 @@ function Job:_run_slice(generation)
     return
   end
 
-  local ok, done = xpcall(self._step_slice, util.wrap_stacktrace, self, generation)
+  local ok, done = xpcall(self._step_slice, util.wrap_stacktrace, self, generation, self._budget_ns)
   if not self._active or generation ~= self._generation then
     return
   end
   if not ok then
-    self:_finish(util.format_error(done))
+    self:_finish(util.format_error(done --[[@as CsvView.Error]]))
   elseif done then
     self:_finish()
   else
@@ -73,15 +86,9 @@ function Job:flush()
   local finished, callback_error = pcall(function()
     while self._active do
       local generation = self._generation
-      local ok, err = xpcall(function()
-        while self._active and generation == self._generation do
-          if self._task:step(self._granularity) then
-            return
-          end
-        end
-      end, util.wrap_stacktrace)
+      local ok, err = xpcall(self._step_slice, util.wrap_stacktrace, self, generation, math.huge)
       if self._active and generation == self._generation then
-        self:_finish(not ok and util.format_error(err) or nil)
+        self:_finish(not ok and util.format_error(err --[[@as CsvView.Error]]) or nil)
       end
     end
   end)

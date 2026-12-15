@@ -6,7 +6,8 @@ local util = require("csvview.util")
 local views = require("csvview.view")
 
 describe("coordinate queries and motions", function()
-  local buf, metrics
+  local buf ---@type integer
+  local metrics ---@type CsvView.Metrics
 
   local function parse(lines)
     api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -42,7 +43,7 @@ describe("coordinate queries and motions", function()
   it("resolves physical segments to complete logical fields", function()
     assert.same({ 2, 5 }, { query.record_range(metrics, 3) })
     assert.same({ 1, 1 }, { query.record_range(metrics, 1) })
-    assert.is_nil(query.record_range(metrics, 9))
+    assert.is_nil((query.record_range(metrics, 9)))
     assert.equals(4, query.record_field_count(metrics, 3))
     assert.equals(0, query.record_field_count(metrics, 1))
     assert.equals(2, query.row_idx(metrics, 5))
@@ -65,24 +66,13 @@ describe("coordinate queries and motions", function()
     assert.same({ 1001, 7, 3000, 7, 3002 }, { query.field_at(metrics, 7, 3000) })
   end)
 
-  it("expands delimiters and strips only complete enclosing quotes", function()
-    local quote = string.byte('"')
+  it("expands outer ranges to include delimiters", function()
     assert.same({ 2, 4, 4, 8 }, { query.field_outer_range(metrics, 2, 2) })
     assert.same({ 5, 1, 5, 4 }, { query.field_outer_range(metrics, 3, 4) })
     assert.same({ 6, 8, 6, 10 }, { query.field_outer_range(metrics, 6, 3) })
-    assert.same({ 2, 5, 4, 5 }, { query.field_inner_range(metrics, buf, 3, 2, quote) })
-    assert.same({ 6, 3, 6, 7 }, { query.field_inner_range(metrics, buf, 6, 2, quote) })
-    assert.same({ 8, 1, 8, 7 }, { query.field_inner_range(metrics, buf, 8, 1, quote) })
-    assert.same({ 8, 10, 8, 25 }, { query.field_inner_range(metrics, buf, 8, 2, quote) })
   end)
 
-  it("iterates physical column segments and traverses logical records both ways", function()
-    local segments = {}
-    for lnum, sc, ec, width, numeric in query.iter_column(metrics, 2, 2, 4) do
-      segments[#segments + 1] = { lnum, sc, ec, width, numeric }
-    end
-    assert.same({ { 2, 4, 10, 6, false }, { 3, 0, 6, 6, false }, { 4, 0, 6, 6, false } }, segments)
-
+  it("traverses logical records both ways", function()
     local forward, backward = {}, {}
     for row, first, last in query.iter_records(metrics, 1, 1) do
       forward[#forward + 1] = { row, first, last }

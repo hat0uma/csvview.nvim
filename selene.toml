@@ -3,3 +3,6 @@ std="vim"
 [lints]
 mixed_table="allow"
 unused_variable="allow"
+# Neovim runs LuaJIT, which supports "\xNN" escapes. selene only accepts them for Roblox,
+# and LuaJIT already rejects unknown escapes when it loads a file.
+bad_string_escape="allow"

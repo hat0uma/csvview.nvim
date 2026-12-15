@@ -3,7 +3,8 @@ local csvview = require("csvview")
 local ns = api.nvim_get_namespaces().csv_extmark
 
 describe("csvview rendering with a closed fold", function()
-  local buf, folded_win
+  local buf ---@type integer
+  local folded_win ---@type integer
 
   after_each(function()
     if api.nvim_win_is_valid(folded_win) then

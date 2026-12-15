@@ -8,7 +8,7 @@ M._saved_sidescrolloff = {} --- @type table<integer,integer> winid -> 'sidescrol
 
 --- Get the separator drawn at the right edge of the pinned columns.
 ---@param opts CsvView.InternalOptions
----@return string|(string| { [1]:string, [2]:string })[]
+---@return CsvView.BorderStyle|(string|{ [1]: string, [2]: string })[]
 local function get_separator_border(opts)
   local separator = opts.view.sticky_columns.separator
   if not separator then
@@ -94,7 +94,8 @@ local function show_corner(winid, view, width, wininfo)
     zindex = 55,
   })
 
-  scroll_overlay_to(overlay, view.header_lnum)
+  -- The corner is only shown for views with a header line.
+  scroll_overlay_to(overlay, view.header_lnum --[[@as integer]])
 end
 
 --- Width of the pinned region, or nil if this window has nothing to pin.
@@ -195,25 +196,27 @@ function M.redraw()
     if view then
       width, wininfo = pinned_width(winid, view)
     end
-    local winview = width and vim.api.nvim_win_call(winid, vim.fn.winsaveview)
-    if not width then
+    if not view or not width then
       M.close_columns_win_for(winid)
-    elseif not should_show(winview) then
-      -- Keep the reservation, drop the overlays.
-      set_sidescrolloff(winid, width)
-      close_overlay(M._sticky_columns_wins, winid)
-      close_overlay(M._corner_wins, winid)
     else
-      -- Reserve the room before the overlay is needed, so the cursor is never
-      -- caught behind it on the redraw that first scrolls the window.
-      set_sidescrolloff(winid, width)
-      show_sticky_columns(winid, view, width, wininfo, winview.topline)
-
-      -- The corner is only needed where a sticky header is actually drawn.
-      if view.header_lnum and require("csvview.sticky_header")._sticky_header_wins[winid] then
-        show_corner(winid, view, width, wininfo)
-      else
+      local winview = vim.api.nvim_win_call(winid, vim.fn.winsaveview)
+      if not should_show(winview) then
+        -- Keep the reservation, drop the overlays.
+        set_sidescrolloff(winid, width)
+        close_overlay(M._sticky_columns_wins, winid)
         close_overlay(M._corner_wins, winid)
+      else
+        -- Reserve the room before the overlay is needed, so the cursor is never
+        -- caught behind it on the redraw that first scrolls the window.
+        set_sidescrolloff(winid, width)
+        show_sticky_columns(winid, view, width, wininfo, winview.topline)
+
+        -- The corner is only needed where a sticky header is actually drawn.
+        if view.header_lnum and require("csvview.sticky_header")._sticky_header_wins[winid] then
+          show_corner(winid, view, width, wininfo)
+        else
+          close_overlay(M._corner_wins, winid)
+        end
       end
     end
   end

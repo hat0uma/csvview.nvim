@@ -391,13 +391,9 @@ local function generate_report(bufnr, metrics, info, show_debug)
   end
 
   -- Evidences
-  if info.delimiter.auto_detected then
+  if info.delimiter.auto_detected and info.delimiter.scores then
     builder:section("Delimiter Confidence")
     builder:add_detection_scores(info.delimiter.scores)
-  end
-  if info.quote_char.auto_detected then
-    builder:section("Quote Confidence")
-    builder:add_detection_scores(info.quote_char.scores)
   end
   if info.header.reason then
     local header_section_title = "Header Analysis"

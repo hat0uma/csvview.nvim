@@ -75,14 +75,15 @@ end
 ---@param callbacks vim.api.keyset.buf_attach
 ---@return fun() detach_bufevent
 function M.buf_attach(bufnr, callbacks)
-  local detached = false
+  local disposed = false
+  local attached = false
   local function wrap_buf_attach_handler(cb)
     if not cb then
       return nil
     end
 
     return function(...)
-      if detached then
+      if disposed then
         return true -- detach
       end
 
@@ -91,12 +92,17 @@ function M.buf_attach(bufnr, callbacks)
   end
 
   local function attach_events()
-    vim.api.nvim_buf_attach(bufnr, false, {
+    attached = vim.api.nvim_buf_attach(bufnr, false, {
       on_lines = wrap_buf_attach_handler(callbacks.on_lines),
       on_bytes = wrap_buf_attach_handler(callbacks.on_bytes),
       on_changedtick = wrap_buf_attach_handler(callbacks.on_changedtick),
       on_reload = wrap_buf_attach_handler(callbacks.on_reload),
-      on_detach = wrap_buf_attach_handler(callbacks.on_detach),
+      on_detach = function(...)
+        attached = false
+        if not disposed and callbacks.on_detach then
+          return callbacks.on_detach(...)
+        end
+      end,
       preview = true, -- for inccommand
     })
   end
@@ -104,9 +110,13 @@ function M.buf_attach(bufnr, callbacks)
   -- Attach to buffer
   attach_events()
 
-  -- Re-register events on `:e`
+  -- :checktime keeps the subscription and sends on_reload after BufReadPost.
+  -- Only re-register if Neovim actually detached the previous listener.
   local buf_event_auid = vim.api.nvim_create_autocmd({ "BufReadPost" }, {
     callback = function()
+      if attached or disposed then
+        return
+      end
       attach_events()
       if callbacks.on_reload then
         callbacks.on_reload("reload", bufnr)
@@ -117,12 +127,12 @@ function M.buf_attach(bufnr, callbacks)
 
   -- detach
   return function()
-    if detached then
+    if disposed then
       return
     end
 
     vim.api.nvim_del_autocmd(buf_event_auid)
-    detached = true
+    disposed = true
   end
 end
 
@@ -138,13 +148,13 @@ function M.wrap_stacktrace(err)
   if type(err) == "table" then
     return vim.tbl_deep_extend("keep", err, { stacktrace = debug.traceback("", 2) })
   else
-    return { err = err, stacktrace = debug.traceback("", 2) }
+    return { err = tostring(err), stacktrace = debug.traceback("", 2) }
   end
 end
 
 --- Propagate error with context
 ---@param err string|CsvView.Error|nil
----@param context table<string,any>| nil
+---@param context table?
 function M.error_with_context(err, context)
   if type(err) == "string" then
     err = vim.tbl_deep_extend("keep", { err = err }, context or {})
@@ -188,50 +198,6 @@ M.print_structured_error = vim.schedule_wrap(function(header, err)
   })
 end)
 
---- Create a comment detection function based on parser options.
----
---- The returned function checks if a line is a comment by:
---- 1. Line number check: If `opts.parser.comment_lines` is set, any line with
----    lnum <= comment_lines is considered a comment (useful for header rows).
---- 2. Prefix check: If the line starts with any prefix in `opts.parser.comments`,
----    it is considered a comment (e.g., "#", "//").
----
---- The function is cached per option values, so the same options always return the same function.
---- This is called for every line while parsing, and LuaJIT specializes traces to the called closure,
---- so recreating it for every parse would invalidate the compiled traces.
----
----@param opts CsvView.InternalOptions
----@return fun(lnum: integer, line: string): boolean
-function M.create_is_comment(opts)
-  local comment_lines = opts.parser.comment_lines
-  local comments = vim.deepcopy(opts.parser.comments or {})
-
-  local key = tostring(comment_lines) .. "\0" .. table.concat(comments, "\0")
-  local cached = M._is_comment_cache[key]
-  if cached then
-    return cached
-  end
-
-  local fn = function(lnum, line)
-    -- check comment section
-    if comment_lines and lnum <= comment_lines then
-      return true
-    end
-
-    for _, comment in ipairs(comments) do
-      if vim.startswith(line, comment) then
-        return true
-      end
-    end
-    return false
-  end
-  M._is_comment_cache[key] = fn
-  return fn
-end
-
----@type table<string, fun(lnum: integer, line: string): boolean>
-M._is_comment_cache = {}
-
 --- Resolve delimiter character
 ---@param bufnr integer
 ---@param opts CsvView.InternalOptions
@@ -241,33 +207,19 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
   local delim = opts.parser.delimiter
   ---@diagnostic disable-next-line: no-unknown
   local char
-  local auto, scores --- @type boolean, table<string,number>?
+  local auto = false
+  local scores ---@type table<string,number>?
   if type(delim) == "function" then
     char = delim(bufnr)
-    auto = false
   elseif type(delim) == "string" then
     char = delim
-    auto = false
   elseif type(delim) == "table" then
-    if type(delim.default) == "string" then ---@diagnostic disable-line: undefined-field
-      -- Backwards compatibility for opts.parser.delimiter.default
-      vim.deprecate("opts.parser.delimiter.default", "opts.parser.delimiter.fallbacks", "2.0.0", "csvview.nvim")
-      delim.ft["csv"] = delim.default ---@diagnostic disable-line: undefined-field
-    end
     -- If the delimiter is a table, it should contain a mapping of filetypes to delimiters.
     -- If the filetype is not found, it will try to detect the delimiter using the sniffer.
-    char = delim.ft[vim.bo.filetype]
+    char = delim.ft[vim.bo[bufnr].filetype]
     if not char then
-      char, scores = require("csvview.sniffer").buf_detect_delimiter(
-        bufnr,
-        quote_char,
-        M.create_is_comment(opts),
-        opts.parser.max_lookahead,
-        delim.fallbacks
-      )
+      char, scores = require("csvview.sniffer").buf_detect_delimiter(bufnr, quote_char, opts.parser, delim.fallbacks)
       auto = true
-    else
-      auto = false
     end
   end
 
@@ -275,21 +227,13 @@ function M.resolve_delimiter(bufnr, opts, quote_char)
   return char, auto, scores
 end
 
---- Get quote char character
----@param bufnr integer
 ---@param opts CsvView.InternalOptions
----@return string quote_char, boolean auto, table<string, number>? scores
-function M.resolve_quote_char(bufnr, opts)
-  local delim = opts.parser.quote_char
-  ---@diagnostic disable-next-line: no-unknown
-  local char
-  if type(delim) == "string" then
-    char = delim
-  end
-
+---@return string quote_char
+function M.resolve_quote_char(opts)
+  local char = opts.parser.quote_char
   assert(type(char) == "string", string.format("quote char must be a string, got %s", type(char)))
   assert(#char == 1, string.format("quote char must be a single character, got %s", char))
-  return char, false
+  return char
 end
 
 --- Get the line number of the header in the buffer
@@ -308,13 +252,7 @@ function M.resolve_header_lnum(bufnr, opts, delimiter, quote_char)
     auto = false
   elseif opts_header_lnum == true then
     -- If header_lnum is true, auto detect the header line
-    header_lnum, reason = require("csvview.sniffer").buf_detect_header(
-      bufnr,
-      delimiter,
-      quote_char,
-      M.create_is_comment(opts),
-      opts.parser.max_lookahead
-    )
+    header_lnum, reason = require("csvview.sniffer").buf_detect_header(bufnr, delimiter, quote_char, opts.parser)
     auto = true
   else
     -- If header_lnum is false or nil, do not use a header line

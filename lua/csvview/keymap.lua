@@ -22,8 +22,8 @@ end
 ---@param opts CsvView.InternalOptions
 function M.register(opts)
   local default_map_opts = { buffer = true }
-  local keymaps = vim.deepcopy(opts.keymaps) ---@type table<string|integer, CsvView.Keymap>
-  local actions = vim.deepcopy(opts.actions)
+  local keymaps = vim.deepcopy(opts.keymaps) --[[@as table<string|integer, CsvView.Keymap>]]
+  local actions = vim.deepcopy(opts.actions) --[[@as table<string, CsvView.Action>]]
   for idx, map in pairs(keymaps) do
     if type(idx) == "string" then
       -- Example:
@@ -66,7 +66,7 @@ end
 --- Unregister keymaps for csvview
 ---@param opts CsvView.InternalOptions
 function M.unregister(opts)
-  local keymaps = opts.keymaps ---@type table<string|integer, CsvView.Keymap>
+  local keymaps = opts.keymaps --[[@as table<string|integer, CsvView.Keymap>]]
   for _, map in pairs(keymaps) do
     local lhs = map[1]
     local mode = map.mode

@@ -1,42 +1,19 @@
+local Parser = require("csvview.parser")
+local buf_reader = require("csvview.buf_reader")
 local M = {}
 
----@class CsvView.Sniffer.Dialect
----@field delimiter string The detected delimiter character
----@field quote_char string The detected quote character
----@field header_lnum integer? The line number of the header row, if detected
-
 local DEFAULT_DELIMITERS = { ",", "\t", ";", "|", ":", " " }
-local DEFAULT_QUOTE_CHARS = { '"', "'" }
 local DEFAULT_BUF_N_SAMPLES = 10
-
---- Create a parser for the given sample lines
----@param sample_lines string[] Sample lines to use instead of the buffer
----@param delimiter string The delimiter character
----@param quote_char string The quote character
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
----@return CsvView.Parser parser The parser instance
-local function create_parser(sample_lines, delimiter, quote_char, comment, max_lookahead)
-  local CsvViewParser = require("csvview.parser")
-  return CsvViewParser:new_with_source(
-    quote_char:byte(),
-    delimiter,
-    comment,
-    max_lookahead,
-    CsvViewParser.LinesSource:new(sample_lines)
-  )
-end
 
 ---Calculate consistency score for a delimiter across multiple lines
 ---@param sample_lines string[] Sample lines to analyze
 ---@param delimiter string The delimiter character
 ---@param quote_char string The quote character
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
+---@param opts CsvView.Options.Parser
 ---@return number score Consistency score (0-1, higher is better)
-function M._calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
+local function calculate_consistency_score(sample_lines, delimiter, quote_char, opts)
   local lines_to_check = #sample_lines
-  local parser = create_parser(sample_lines, delimiter, quote_char, comment, max_lookahead)
+  local parser = Parser.new(sample_lines, opts, quote_char, delimiter)
 
   local field_counts = {} ---@type integer[]
   local total_fields = 0
@@ -44,11 +21,8 @@ function M._calculate_consistency_score(sample_lines, delimiter, quote_char, com
 
   local lnum = 1
   while lnum <= lines_to_check do
-    local is_comment, fields, line_end = parser:parse_line(lnum)
-
-    -- Skip comment lines
-    if not is_comment and #fields > 0 then
-      local n_fields = #fields
+    local n_fields, line_end = parser:sample_record(lnum, lines_to_check)
+    if n_fields > 0 then
       table.insert(field_counts, n_fields)
       total_fields = total_fields + n_fields
       records_count = records_count + 1
@@ -71,7 +45,7 @@ function M._calculate_consistency_score(sample_lines, delimiter, quote_char, com
   end
 
   -- Calculate variance
-  local variance = 0
+  local variance = 0.0
   for _, count in ipairs(field_counts) do
     variance = variance + (count - avg_fields) ^ 2
   end
@@ -84,77 +58,19 @@ function M._calculate_consistency_score(sample_lines, delimiter, quote_char, com
   return consistency_score
 end
 
----Detect quote character by looking for paired quotes
----@param sample_lines string[] Sample lines to analyze
----@param quote_chars? string[] Possible quote characters
----@return string quote_char The detected quote character
----@return table<string, number> scores The scores for quote char
-function M.detect_quote_char(sample_lines, quote_chars)
-  quote_chars = quote_chars or DEFAULT_QUOTE_CHARS
-  local sample = table.concat(sample_lines, "\n")
-  local quote_scores = {} ---@type table<string, number>
-
-  for _, quote_char in ipairs(quote_chars) do
-    local count = 0
-    local in_quote = false
-    local quote_byte = quote_char:byte()
-    local pos = 1
-
-    while pos <= #sample do
-      local char = sample:byte(pos)
-
-      if char == quote_byte then
-        if in_quote and pos < #sample and sample:byte(pos + 1) == quote_byte then
-          -- Escaped quote, skip next character
-          pos = pos + 1
-        else
-          -- Toggle quote state
-          in_quote = not in_quote
-          count = count + 1
-        end
-      end
-
-      pos = pos + 1
-    end
-
-    -- Prefer even counts (properly paired quotes)
-    local score = count
-    if count % 2 == 0 and count > 0 then
-      score = score + 100 -- Bonus for even counts
-    end
-
-    quote_scores[quote_char] = score
-  end
-
-  -- Find the quote character with the highest score
-  local best_quote = quote_chars[1]
-  local best_score = quote_scores[best_quote] or 0
-
-  for quote_char, score in pairs(quote_scores) do
-    if score > best_score then
-      best_quote = quote_char
-      best_score = score
-    end
-  end
-
-  return best_quote, quote_scores
-end
-
 ---Detect delimiter by analyzing field consistency
 ---@param sample_lines string[] Sample lines to analyze
 ---@param delimiters? string[] Possible delimiter characters
 ---@param quote_char string The quote character to use
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
+---@param opts CsvView.Options.Parser
 ---@return string delimiter The detected delimiter character
 ---@return table<string, number> scores The scores for delimiter
-function M.detect_delimiter(sample_lines, delimiters, quote_char, comment, max_lookahead)
+function M.detect_delimiter(sample_lines, delimiters, quote_char, opts)
   delimiters = delimiters or DEFAULT_DELIMITERS
   local delimiter_scores = {} ---@type table<string, number> -- Store scores for each delimiter
 
   for _, delimiter in ipairs(delimiters) do
-    local consistency_score =
-      M._calculate_consistency_score(sample_lines, delimiter, quote_char, comment, max_lookahead)
+    local consistency_score = calculate_consistency_score(sample_lines, delimiter, quote_char, opts)
     delimiter_scores[delimiter] = consistency_score
   end
 
@@ -295,7 +211,7 @@ end
 ---@return number standard_deviation The standard deviation of the values
 ---@return number mean The average of the values
 local function calc_stddev(func, array, start_index)
-  local total = 0
+  local total = 0.0
   local count = 0
 
   for i = start_index or 1, #array do
@@ -308,7 +224,7 @@ local function calc_stddev(func, array, start_index)
   end
 
   local mean = total / count
-  local variance = 0
+  local variance = 0.0
 
   for i = start_index or 1, #array do
     variance = variance + (mean - func(array[i])) ^ 2
@@ -386,18 +302,17 @@ end
 ---@param sample_lines string[] Sample lines to analyze
 ---@param delimiter string The delimiter character
 ---@param quote_char string The quote character
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
+---@param opts CsvView.Options.Parser
 ---@return integer? header_lnum The line number of the header row, if detected
 ---@return string | CsvView.Sniffer.HeaderDetectionReason reason Debug information about the detection process
-function M.detect_header(sample_lines, delimiter, quote_char, comment, max_lookahead)
+function M.detect_header(sample_lines, delimiter, quote_char, opts)
   local reason = { columns = {} } ---@type CsvView.Sniffer.HeaderDetectionReason
   local line_count = #sample_lines
   if line_count < 2 then
     return nil, string.format("Insufficient lines for detecting: %d < 2", line_count)
   end
 
-  local parser = create_parser(sample_lines, delimiter, quote_char, comment, max_lookahead)
+  local parser = Parser.new(sample_lines, opts, quote_char, delimiter)
 
   -- Find the first non-comment line as a header candidate
   local first_valid_lnum ---@type integer?
@@ -436,17 +351,18 @@ function M.detect_header(sample_lines, delimiter, quote_char, comment, max_looka
   -- transpose the data to analyze columns
   local transposed = transpose_fields(data)
 
-  local total_evidence = 0
+  local total_evidence = 0.0
   for col_idx, column_data in ipairs(transposed) do
     local first = column_data[1]
-    local evidence = { --- @type CsvView.Sniffer.ColumnEvidence
+    ---@type CsvView.Sniffer.ColumnEvidence
+    local evidence = {
       col_idx = col_idx,
       first_value = first,
       type_score = 0,
       length_score = 0,
       score = 0,
       detected_type = nil,
-      length_stats = { val = 0, min = 0, max = 0 },
+      length_stats = { val = 0, min = 0, max = 0, mean = 0 },
     }
 
     -- Heuristic 1: Check for type mismatch
@@ -494,43 +410,29 @@ end
 --- Detects the delimiter for a buffer by sampling lines
 ---@param bufnr integer Buffer number to analyze
 ---@param quote_char string Quote character to use
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
+---@param opts CsvView.Options.Parser
 ---@param candidates string[]? Possible delimiters to check
 ---@param n_samples integer? Number of lines to sample
 ---@return string delimiter The detected delimiter character
 ---@return table<string, number> scores The scores for delimiter
-function M.buf_detect_delimiter(bufnr, quote_char, comment, max_lookahead, candidates, n_samples)
+function M.buf_detect_delimiter(bufnr, quote_char, opts, candidates, n_samples)
   n_samples = n_samples or DEFAULT_BUF_N_SAMPLES
-  local sample_lines = vim.api.nvim_buf_get_lines(bufnr, 0, n_samples, false)
-  return M.detect_delimiter(sample_lines, candidates, quote_char, comment, max_lookahead)
-end
-
---- Detects the quote character for a buffer by sampling lines
----@param bufnr integer Buffer number to analyze
----@param candidates string[]? Possible quote characters to check
----@param n_samples integer? Number of lines to sample
----@return string quote_char The detected quote character
----@return table<string, number> scores The scores for quote char
-function M.buf_detect_quote_char(bufnr, candidates, n_samples)
-  n_samples = n_samples or DEFAULT_BUF_N_SAMPLES
-  local sample_lines = vim.api.nvim_buf_get_lines(bufnr, 0, n_samples, false)
-  return M.detect_quote_char(sample_lines, candidates)
+  local sample_lines = buf_reader.get_lines(bufnr, 1, n_samples)
+  return M.detect_delimiter(sample_lines, candidates, quote_char, opts)
 end
 
 --- Detects the header row for a buffer by sampling lines
 ---@param bufnr integer Buffer number to analyze
 ---@param delimiter string The delimiter character to use
 ---@param quote_char string The quote character to use
----@param comment fun(lnum: integer, line: string): boolean Function to determine if a line is a comment
----@param max_lookahead integer Maximum lookahead for parsing
+---@param opts CsvView.Options.Parser
 ---@param n_samples integer? Number of lines to sample
 ---@return integer? header_lnum The line number of the header row, if detected
 ---@return string | CsvView.Sniffer.HeaderDetectionReason reason Debug information about the detection process
-function M.buf_detect_header(bufnr, delimiter, quote_char, comment, max_lookahead, n_samples)
+function M.buf_detect_header(bufnr, delimiter, quote_char, opts, n_samples)
   n_samples = n_samples or DEFAULT_BUF_N_SAMPLES
-  local sample_lines = vim.api.nvim_buf_get_lines(bufnr, 0, n_samples, false)
-  return M.detect_header(sample_lines, delimiter, quote_char, comment, max_lookahead)
+  local sample_lines = buf_reader.get_lines(bufnr, 1, n_samples)
+  return M.detect_header(sample_lines, delimiter, quote_char, opts)
 end
 
 return M

@@ -3,6 +3,11 @@ local M = {}
 local motion = require("csvview.motion")
 local util = require("csvview.util")
 
+---@param bufnr? integer
+---@param cursor_required boolean
+---@return integer? winid nil when csvview is not enabled
+---@return integer bufnr
+---@return CsvView.Metrics metrics
 local function resolve(bufnr, cursor_required)
   bufnr = util.resolve_bufnr(bufnr)
   local view = require("csvview.view").get(bufnr)
@@ -11,7 +16,8 @@ local function resolve(bufnr, cursor_required)
       error("CsvView is not enabled for this buffer.")
     end
     vim.notify("csvview: not enabled for this buffer.")
-    return
+    ---@diagnostic disable-next-line: missing-return-value
+    return nil
   end
 
   local winid = util.buf_get_win(bufnr)
@@ -27,6 +33,9 @@ local function resolve(bufnr, cursor_required)
 end
 
 ---
+--- @alias CsvView.JumpMode "relative" | "absolute"
+--- @alias CsvView.JumpAnchor "start" | "end"
+
 --- @class CsvView.JumpOpts
 ---
 --- Coordinates for jumping, specified as {row, col}.
@@ -41,7 +50,6 @@ end
 --- - `"absolute"`: interprets `pos` as absolute row and column numbers (1-based).
 ---
 --- (default: `"relative"`).
---- @alias CsvView.JumpMode "relative" | "absolute"
 --- @field mode? CsvView.JumpMode
 ---
 --- Determines where the cursor will be placed within the target field.
@@ -49,7 +57,6 @@ end
 --- - `"end"`: places the cursor at the end of the field.
 ---
 --- (default: `"start"`).
---- @alias CsvView.JumpAnchor "start" | "end"
 --- @field anchor? CsvView.JumpAnchor
 ---
 --- If `true`, wraps around columns when moving beyond the last column
@@ -121,12 +128,15 @@ function M.field(bufnr, opts)
   vim.api.nvim_win_set_cursor(winid, { lnum, byte_col })
 end
 
+---@param bufnr? integer
+---@param move fun(metrics: CsvView.Metrics, bufnr: integer, lnum: integer, byte_col: integer): integer?, integer?
+---@param cursor_required boolean
 local function jump_with(bufnr, move, cursor_required)
   local winid, target_buf, metrics = resolve(bufnr, cursor_required)
   if winid then
-    local lnum, byte_col = unpack(vim.api.nvim_win_get_cursor(winid))
-    lnum, byte_col = move(metrics, target_buf, lnum, byte_col)
-    if lnum then
+    local cur_lnum, cur_col = unpack(vim.api.nvim_win_get_cursor(winid))
+    local lnum, byte_col = move(metrics, target_buf, cur_lnum, cur_col)
+    if lnum and byte_col then
       vim.api.nvim_win_set_cursor(winid, { lnum, byte_col })
     end
   end

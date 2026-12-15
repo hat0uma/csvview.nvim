@@ -1,7 +1,7 @@
+local Store = require("csvview.store")
 local api = vim.api
 local ffi = require("ffi")
-local band = require("bit").band
-local Store = require("csvview.store")
+local width_mod = require("csvview.width")
 local EXTMARK_NS = api.nvim_create_namespace("csv_extmark")
 local BORDER_CHAR = "│"
 local RENDERED_PAGE_SIZE = 256
@@ -26,11 +26,27 @@ end
 
 -- The view regenerates decorations after undo. Neovim must not restore
 -- obsolete positions for IDs that may have been reused by a later render.
+---@type vim.api.keyset.set_extmark
 local FIELD_OPTS = { strict = false, undo_restore = false }
+---@type vim.api.keyset.set_extmark
+local FIELD_BEFORE_OPTS = { strict = false, undo_restore = false, virt_text_pos = "inline", right_gravity = false }
+---@type vim.api.keyset.set_extmark
 local BEFORE_OPTS = { strict = false, undo_restore = false, virt_text_pos = "inline", right_gravity = false }
+---@type vim.api.keyset.set_extmark
 local AFTER_OPTS = { strict = false, undo_restore = false, virt_text_pos = "inline", right_gravity = true }
+---@type vim.api.keyset.set_extmark
 local DELIMITER_OPTS = { strict = false, undo_restore = false, hl_group = "CsvViewDelimiter" }
+---@type vim.api.keyset.set_extmark
+local AFTER_DELIMITER_OPTS = {
+  strict = false,
+  undo_restore = false,
+  hl_group = "CsvViewDelimiter",
+  virt_text_pos = "inline",
+  right_gravity = true,
+}
+---@type vim.api.keyset.set_extmark
 local HEADER_OPTS = { strict = false, undo_restore = false, line_hl_group = "CsvViewHeaderLine" }
+---@type vim.api.keyset.set_extmark
 local COMMENT_OPTS = { strict = false, undo_restore = false, hl_group = "CsvViewComment", hl_eol = true }
 
 local util = require("csvview.util")
@@ -71,19 +87,19 @@ local View = {}
 function View:new(bufnr, metrics, opts, header_lnum, on_dispose, delimiter)
   self.__index = self
 
-  local obj = {}
-  obj.bufnr = bufnr
-  obj.metrics = metrics
-  obj.opts = opts
-  obj.header_lnum = header_lnum
-  obj._rendered = {}
-  obj._rendered_n = 0
-  obj._render_context = {}
-  obj._delimiter = delimiter or ((vim.b[bufnr].csvview_info or {}).delimiter or {}).text
-  obj._on_dispose = on_dispose
-  obj._locked = false
-
-  setmetatable(obj, self)
+  ---@type CsvView.View
+  local obj = setmetatable({
+    bufnr = bufnr,
+    metrics = metrics,
+    opts = opts,
+    header_lnum = header_lnum,
+    _rendered = {},
+    _rendered_n = 0,
+    _render_context = {},
+    _delimiter = delimiter or ((vim.b[bufnr].csvview_info or {}).delimiter or {}).text,
+    _on_dispose = on_dispose,
+    _locked = false,
+  }, self)
   obj:_refresh_delimiter_width()
   return obj
 end
@@ -93,16 +109,25 @@ local function render_lines(self, top_lnum, bot_lnum, context)
   local opts = self.opts.view
   local spacing, min_width = opts.spacing, opts.min_column_width
   local border = opts.display_mode == "border"
-  local left, right, fixed_spacing
+  local left, right, fixed_spacing = 0, 0, nil
   if type(spacing) == "table" then
     left, right = spacing.left or 0, spacing.right or 0
   else
     assert(type(spacing) == "number", "`view.spacing` expected integer or table.")
-    left, right, fixed_spacing = 0, spacing, spacing
+    local n = spacing --[[@as integer]]
+    left, right, fixed_spacing = 0, n, n
   end
   local metrics = self.metrics
-  local store = metrics._store
-  for lnum = top_lnum, bot_lnum do
+  local delim_len = metrics._store.delim_len
+  local col_max = metrics._col_max
+  local bptr = metrics._parser.reader:buf_ptr()
+  width_mod.sync_options()
+  local buf = self.bufnr
+  local set_extmark = api.nvim_buf_set_extmark
+  local max = math.max
+  local min = math.min
+
+  for lnum = top_lnum, min(bot_lnum, metrics._parser.reader:line_count()) do
     context.lnum, context.column_index = lnum, nil
     if not self:_already_rendered(lnum) then
       local kind, nf, skipped, terminated = metrics:line_info(lnum)
@@ -111,33 +136,74 @@ local function render_lines(self, top_lnum, bot_lnum, context)
         local leading_pad = kind == Store.ML_CONT
         if nf > 0 then
           local unterminated_col = self:_unterminated_column(lnum, kind, terminated)
-          local block, base, _, wide = store:fields(lnum)
-          local offset = 0
-          for i = 1, nf do
+          local segs, seg_count = metrics:_segments(lnum, kind, bptr)
+          local limit = min(nf, seg_count)
+          local row = lnum - 1
+          for i = 1, limit do
             local col = skipped + i
             context.column_index = col
-            local slot = base + i - 1
-            local end_col = block.fend[slot]
-            local next_offset = i < nf and end_col + store.delim_len or nil
-            local field_rendered, before = self:_render_field(
-              lnum,
-              col,
-              offset,
-              end_col,
-              Store.width(block, slot, wide),
-              band(block.fwn[slot], 1) ~= 0,
-              next_offset,
-              col ~= unterminated_col,
-              min_width,
-              left,
-              right,
-              fixed_spacing,
-              border,
-              retained_widths and retained_widths[col]
-            )
-            rendered = rendered or field_rendered
-            leading_pad = leading_pad or (i == 1 and before > 0)
-            offset = next_offset
+            local column = col_max[col]
+            local retained = retained_widths and retained_widths[col]
+            if column or retained then
+              local seg = segs[i - 1]
+              local offset = seg.offset
+              local end_col = seg.end_offset
+              local next_offset = (i < limit and end_col + delim_len or nil) --[[@as integer?]]
+              local col_terminated = col ~= unterminated_col
+
+              local alignment = (max(column or 0, min_width, retained or 0) - seg.display_width) --[[@as integer]]
+              local before = offset == 0 and 0 or left
+              local after = right
+              if seg.is_number ~= 0 then
+                if fixed_spacing then
+                  before, after = fixed_spacing, 0
+                end
+                before = before + alignment
+              else
+                after = after + alignment
+              end
+
+              local has_hl = col_terminated and end_col > offset
+              if has_hl and before > 0 then
+                FIELD_BEFORE_OPTS.hl_group = HL[(col - 1) % 9]
+                FIELD_BEFORE_OPTS.end_col = end_col
+                FIELD_BEFORE_OPTS.virt_text = padding_text(before)
+                set_extmark(buf, EXTMARK_NS, row, offset, FIELD_BEFORE_OPTS)
+              else
+                if has_hl then
+                  FIELD_OPTS.hl_group = HL[(col - 1) % 9]
+                  FIELD_OPTS.end_col = end_col
+                  set_extmark(buf, EXTMARK_NS, row, offset, FIELD_OPTS)
+                end
+                if before > 0 then
+                  BEFORE_OPTS.virt_text = padding_text(before)
+                  set_extmark(buf, EXTMARK_NS, row, offset, BEFORE_OPTS)
+                end
+              end
+
+              if after > 0 and next_offset and not border then
+                AFTER_DELIMITER_OPTS.end_col = next_offset
+                AFTER_DELIMITER_OPTS.virt_text = padding_text(after)
+                set_extmark(buf, EXTMARK_NS, row, end_col, AFTER_DELIMITER_OPTS)
+              else
+                if after > 0 then
+                  AFTER_OPTS.virt_text = padding_text(after)
+                  set_extmark(buf, EXTMARK_NS, row, end_col, AFTER_OPTS)
+                end
+                if next_offset then
+                  DELIMITER_OPTS.end_col = next_offset
+                  DELIMITER_OPTS.conceal = border and BORDER_CHAR or nil
+                  set_extmark(buf, EXTMARK_NS, row, end_col, DELIMITER_OPTS)
+                end
+              end
+
+              if has_hl or before > 0 or after > 0 or next_offset ~= nil then
+                rendered = true
+              end
+              if i == 1 and before > 0 then
+                leading_pad = true
+              end
+            end
           end
         end
         if rendered then
@@ -156,49 +222,52 @@ function View:render_lines(top_lnum, bot_lnum)
   local context = self._render_context
   context.lnum, context.column_index = nil, nil
   local ok, err = xpcall(render_lines, util.wrap_stacktrace, self, top_lnum, bot_lnum, context)
+  FIELD_BEFORE_OPTS.virt_text = nil
   BEFORE_OPTS.virt_text = nil
   AFTER_OPTS.virt_text = nil
+  AFTER_DELIMITER_OPTS.virt_text = nil
   if not ok then
     util.error_with_context(err, context)
   end
 end
 
---- Render visible spans, skipping lines represented by a closed fold.
-function View:render_window(winid, top, bot)
-  local height = api.nvim_win_get_height(winid)
-  if bot - top <= height or not api.nvim_get_option_value("foldenable", { win = winid }) then
+--- Render visible spans in the current window, skipping closed folds.
+local function render_visible(self, top, bot)
+  local height = api.nvim_win_get_height(0)
+  if bot - top <= height or not vim.wo.foldenable then
     self:render_lines(top, bot)
-    self:_schedule_eviction()
     return
   end
 
-  local spans = api.nvim_win_call(winid, function()
-    local visible = {}
-    local lnum, span_start = top, top
-    for _ = 1, height do
-      if lnum > bot then
-        break
-      end
-      local fold_end = vim.fn.foldclosedend(lnum)
-      if fold_end == -1 then
-        lnum = lnum + 1
-      else
-        if span_start < lnum then
-          visible[#visible + 1] = span_start
-          visible[#visible + 1] = lnum - 1
-        end
-        lnum = fold_end + 1
-        span_start = lnum
-      end
+  local lnum, span_start = top, top
+  for _ = 1, height do
+    if lnum > bot then
+      break
     end
-    if span_start < lnum then
-      visible[#visible + 1] = span_start
-      visible[#visible + 1] = lnum - 1
+    local fold_end = vim.fn.foldclosedend(lnum)
+    if fold_end == -1 then
+      lnum = lnum + 1
+    else
+      if span_start < lnum then
+        self:render_lines(span_start, lnum - 1)
+      end
+      lnum = fold_end + 1
+      span_start = lnum
     end
-    return visible
-  end)
-  for i = 1, #spans, 2 do
-    self:render_lines(spans[i], spans[i + 1])
+  end
+  if span_start < lnum then
+    self:render_lines(span_start, lnum - 1)
+  end
+end
+
+function View:render_window(winid, top, bot)
+  -- Decoration callbacks can run with another window's wrap and tab stops.
+  if api.nvim_get_current_win() == winid then
+    render_visible(self, top, bot)
+  else
+    api.nvim_win_call(winid, function()
+      render_visible(self, top, bot)
+    end)
   end
   self:_schedule_eviction()
 end
@@ -221,7 +290,7 @@ end
 
 --- Display width of the first `count` columns, delimiters included.
 ---
---- Mirrors the padding rules of `_render_field`: each column occupies its width
+--- Mirrors the padding rules of `render_lines`: each column occupies its width
 --- plus the configured spacing, and every column is followed by a delimiter.
 --- Returns nil while the metrics for those columns are still being computed.
 ---@param count integer number of columns, counted from the left
@@ -234,9 +303,11 @@ function View:pinned_width(count)
 
   local opts, metrics = self.opts.view, self.metrics
   local spacing = opts.spacing
-  local left, right = 0, spacing
+  local left, right = 0, 0
   if type(spacing) == "table" then
     left, right = spacing.left or 0, spacing.right or 0
+  else
+    right = spacing --[[@as integer]]
   end
   local version = metrics:layout_version()
   local retained_widths = self.metrics:retained_widths()
@@ -262,7 +333,7 @@ function View:pinned_width(count)
       return nil -- not computed yet, or fewer columns than requested
     end
 
-    local column_width = math.max(column or 0, retained or 0, opts.min_column_width)
+    local column_width = math.max(column or 0, retained or 0, opts.min_column_width) --[[@as integer]]
     width = width + column_width + (column_index == 1 and 0 or left) + right + delimiter_width
   end
   if not metrics:is_dirty() then
@@ -318,6 +389,9 @@ function View:clear()
 end
 
 --- Forget the rendered flags in an inclusive range, returning whether any were set.
+---@param first integer
+---@param last integer
+---@return boolean
 function View:_forget_rendered(first, last)
   local removed = 0
   local from, to = first - 1, last - 1
@@ -341,6 +415,8 @@ function View:_forget_rendered(first, last)
   return removed > 0
 end
 
+---@param first integer
+---@param last integer
 function View:_clear_namespace(first, last)
   api.nvim_buf_clear_namespace(self.bufnr, EXTMARK_NS, first - 1, last)
   if self:_rendered_flag(first - 1) == COMMENT then
@@ -352,15 +428,20 @@ function View:_clear_namespace(first, last)
 end
 
 --- Clear the extmarks and flags in an inclusive, 1-based line range.
+---@param first integer
+---@param last integer
 function View:invalidate_range(first, last)
   self:_clear_namespace(first, last)
   self:_forget_rendered(first, last)
 end
 
-function View:clear_line(lnum)
-  self:invalidate_range(lnum, lnum)
-end
-
+--- Shift rendered flags for an nvim_buf_attach on_lines event and invalidate the edited lines.
+---@param first integer 0-based first changed line
+---@param prev_last integer exclusive end before the change
+---@param last integer exclusive end after the change
+---@param splice_at_column_zero boolean
+---@param defer_clear boolean Only forget flags; the caller clears extmarks later
+---@return integer invalid_end Last 1-based line that needs re-rendering
 function View:on_lines(first, prev_last, last, splice_at_column_zero, defer_clear)
   local replaced_marks = prev_last > first and self:_forget_rendered(first + 1, prev_last)
   local delta = last - prev_last
@@ -467,21 +548,29 @@ end
 -- private methods
 -------------------------------------------------------
 
+---@param lnum integer
+---@return integer flag 0 when not rendered
 function View:_rendered_flag(lnum)
   local index = lnum - 1
   local page = self._rendered[math.floor(index / RENDERED_PAGE_SIZE)]
   return page and page[index % RENDERED_PAGE_SIZE] or 0
 end
 
+---@param lnum integer
+---@return boolean
 function View:_already_rendered(lnum)
   return self:_rendered_flag(lnum) ~= 0
 end
 
+---@param lnum integer
+---@param flag integer
 function View:_mark_rendered(lnum, flag)
   self:_set_rendered_flag(lnum, flag)
   self._rendered_n = self._rendered_n + 1
 end
 
+---@param lnum integer
+---@param flag integer
 function View:_set_rendered_flag(lnum, flag)
   local index = lnum - 1
   local page_index = math.floor(index / RENDERED_PAGE_SIZE)
@@ -493,63 +582,16 @@ function View:_set_rendered_flag(lnum, flag)
   page[index % RENDERED_PAGE_SIZE] = flag
 end
 
-function View:_render_field(
-  lnum,
-  column_index,
-  offset,
-  end_col,
-  width,
-  is_number,
-  next_offset,
-  terminated,
-  min_width,
-  left,
-  right,
-  spacing,
-  border,
-  retained
-)
-  local column = self.metrics:column_width(column_index)
-  if not column and not retained then
-    return false, 0
-  end
-
-  local buf, row = self.bufnr, lnum - 1
-  if terminated then
-    FIELD_OPTS.hl_group = HL[(column_index - 1) % 9]
-    FIELD_OPTS.end_col = end_col
-    api.nvim_buf_set_extmark(buf, EXTMARK_NS, row, offset, FIELD_OPTS)
-  end
-
-  local alignment = math.max(column or 0, min_width, retained or 0) - width
-  local before = offset == 0 and 0 or left
-  local after = right
-  if is_number then
-    if spacing then
-      before, after = spacing, 0
-    end
-    before = before + alignment
-  else
-    after = after + alignment
-  end
-
-  if before > 0 then
-    BEFORE_OPTS.virt_text = padding_text(before)
-    api.nvim_buf_set_extmark(buf, EXTMARK_NS, row, offset, BEFORE_OPTS)
-  end
-  if after > 0 then
-    AFTER_OPTS.virt_text = padding_text(after)
-    api.nvim_buf_set_extmark(buf, EXTMARK_NS, row, end_col, AFTER_OPTS)
-  end
-  if next_offset then
-    DELIMITER_OPTS.end_col = next_offset
-    DELIMITER_OPTS.conceal = border and BORDER_CHAR or nil
-    api.nvim_buf_set_extmark(buf, EXTMARK_NS, row, end_col, DELIMITER_OPTS)
-  end
-  return terminated or before > 0 or after > 0 or next_offset ~= nil, before
-end
-
 --- Add row-level highlights and any leading multiline padding before the field marks.
+---@param lnum integer
+---@param kind integer
+---@param nf integer
+---@param skipped integer
+---@param min_width integer
+---@param left integer
+---@param right integer
+---@param retained_widths? table<integer, integer>
+---@return boolean has_marks
 function View:_render_line_start(lnum, kind, nf, skipped, min_width, left, right, retained_widths)
   if kind == Store.COMMENT then
     COMMENT_OPTS.end_row = lnum
@@ -568,9 +610,13 @@ function View:_render_line_start(lnum, kind, nf, skipped, min_width, left, right
   return lnum == self.header_lnum
 end
 
+---@param lnum integer
+---@param kind integer
+---@param terminated boolean
+---@return integer? col Last column of an unterminated multiline record
 function View:_unterminated_column(lnum, kind, terminated)
   if (kind == Store.ML_START or kind == Store.ML_CONT) and not terminated then
-    local _, end_lnum = self.metrics:get_logical_row_range(lnum)
+    local _, end_lnum = self.metrics._store:record_range(lnum)
     local end_kind, nf, skipped = self.metrics:line_info(end_lnum)
     assert(end_kind == Store.ML_CONT)
     return skipped + nf
@@ -578,13 +624,24 @@ function View:_unterminated_column(lnum, kind, terminated)
 end
 
 --- Align continuation segments with the first line of the record.
+---@param nf integer
+---@param skipped integer
+---@param min_width integer
+---@param left integer
+---@param right integer
+---@param retained_widths? table<integer, integer>
+---@return integer
 function View:_calculate_padding_for_multiline(nf, skipped, min_width, left, right, retained_widths)
   local padding = 0
   for i = skipped, 1, -1 do
     local width = self.metrics:column_width(i)
     local retained = retained_widths and retained_widths[i]
     if width or retained then
-      padding = padding + math.max(width or 0, min_width, retained or 0) + right
+      padding = padding
+        + (
+          math.max(width or 0, min_width, retained or 0) --[[@as integer]]
+        )
+        + right
     end
   end
   -- A continuation with fields follows every skipped column's delimiter.
