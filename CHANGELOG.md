@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/hat0uma/csvview.nvim/compare/v1.4.0...v2.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* Remove parser.delimiter.default and sticky_header.statuscolumn. Use parser.delimiter.ft.csv and win_overlay.statuscolumn instead.
+
+### Performance Improvements
+
+* rearchitect CSV parsing and rendering for large files ([#103](https://github.com/hat0uma/csvview.nvim/issues/103)) ([f61cdcd](https://github.com/hat0uma/csvview.nvim/commit/f61cdcd2053f23df2620cc4f2c6b15bcd19725fa))
+
 ## [1.4.0](https://github.com/hat0uma/csvview.nvim/compare/v1.3.0...v1.4.0) (2026-12-07)
 
 
