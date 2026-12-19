@@ -158,7 +158,11 @@ describe("max_column_width", function()
   it("rejects invalid widths", function()
     for _, value in ipairs({ 0, -1, 1.5, "10" }) do
       assert.has_error(function()
-        config.get({ view = { max_column_width = value } })
+        config.get({
+          view = {
+            max_column_width = value --[[@as integer]],
+          },
+        })
       end)
     end
     assert.has_no.errors(function()

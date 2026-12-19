@@ -182,10 +182,16 @@ function M.field(bufnr)
   })
 end
 
---- Close the preview opened from `winid` (the current window by default).
+--- Close the preview opened from `winid`, or the preview `winid` itself (the current window by default).
 ---@param winid integer?
 function M.close(winid)
-  close(winid or api.nvim_get_current_win())
+  winid = winid or api.nvim_get_current_win()
+  for source_winid, preview in pairs(previews) do
+    if source_winid == winid or preview.winid == winid then
+      close(source_winid)
+      return
+    end
+  end
 end
 
 return M
