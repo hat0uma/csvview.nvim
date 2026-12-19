@@ -65,6 +65,21 @@ local cmdline = Cmdline:new({
     candidates = { "none", "auto", "" },
   },
   {
+    name = "max_column_width",
+    ---@param options CsvView.CmdlineOptions
+    ---@param value string
+    set = function(options, value)
+      local width = tonumber(value)
+      if value == "false" or value == "none" or width == 0 then
+        options.view.max_column_width = false
+      else
+        -- Invalid widths are reported by config validation.
+        options.view.max_column_width = width or value --[[@as integer]]
+      end
+    end,
+    candidates = { "none", "" },
+  },
+  {
     name = "sticky_columns",
     ---@param options CsvView.CmdlineOptions
     ---@param value string

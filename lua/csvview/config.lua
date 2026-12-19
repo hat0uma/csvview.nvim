@@ -12,6 +12,7 @@ local M = {}
 
 ---@class CsvView.Options.View
 ---@field min_column_width? integer
+---@field max_column_width? integer|false
 ---@field spacing? integer|CsvView.Options.View.Spacing
 ---@field display_mode? CsvView.Options.View.DisplayMode
 ---@field header_lnum? integer|false|true
@@ -144,6 +145,17 @@ M.defaults = {
     --- minimum width of a column
     --- @type integer
     min_column_width = 5,
+
+    --- maximum width of a column
+    --- Fields wider than this are truncated and end with `…`.
+    --- In Insert mode the limit is lifted for the column being edited.
+    --- Use the `preview_field` action to see the whole field in a floating window.
+    --- set `false` to disable truncation
+    --- You can also specify it on the command line.
+    --- e.g:
+    --- :CsvViewEnable max_column_width=30
+    --- @type integer|false
+    max_column_width = false,
 
     --- spacing between columns.
     --- A number keeps the legacy behavior of adding that many spaces after each column.
@@ -318,6 +330,14 @@ M.defaults = {
       noremap = true,
       silent = true,
     },
+    preview_field = {
+      function()
+        require("csvview.preview").field(0)
+      end,
+      desc = "[csvview] Preview the current field in a floating window",
+      noremap = true,
+      silent = true,
+    },
   },
 }
 
@@ -332,6 +352,7 @@ local HL = {
   HeaderLine = "CsvViewHeaderLine",
   StickyHeaderSeparator = "CsvViewStickyHeaderSeparator",
   StickyColumnsSeparator = "CsvViewStickyColumnsSeparator",
+  Truncated = "CsvViewTruncated",
   -- use built-in csv syntax highlight group.
   Col0 = "CsvViewCol0",
   Col1 = "CsvViewCol1",
@@ -365,6 +386,7 @@ M._highlight_links = {
   [HL.HeaderLine] = false,
   [HL.StickyHeaderSeparator] = "Delimiter",
   [HL.StickyColumnsSeparator] = "Delimiter",
+  [HL.Truncated] = "NonText",
   [HL.Col0] = "csvCol0",
   [HL.Col1] = "csvCol1",
   [HL.Col2] = "csvCol2",
@@ -397,6 +419,17 @@ function M.validate_comments(prefixes)
   end
 end
 
+--- Validate `view.max_column_width`.
+---@param value any
+function M.validate_max_column_width(value)
+  if value == false or value == nil then
+    return
+  end
+  if type(value) ~= "number" or value < 1 or value % 1 ~= 0 then
+    error("csvview: `view.max_column_width` must be a positive integer or false, got " .. vim.inspect(value))
+  end
+end
+
 --- Merge two configuration tables.
 ---@param internal CsvView.InternalOptions
 ---@param user CsvView.Options|CsvView.InternalOptions
@@ -404,6 +437,7 @@ end
 local function merge_config(internal, user)
   local config = vim.tbl_deep_extend("force", internal, user)
   M.validate_comments(config.parser.comments)
+  M.validate_max_column_width(config.view and config.view.max_column_width)
 
   -- Do not merge delimiter.ft, prioritize user settings
   -- This considers cases like disabling the default ft mappings for csv and tsv.

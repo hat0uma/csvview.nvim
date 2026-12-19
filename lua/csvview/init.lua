@@ -11,6 +11,7 @@ local CsvViewMetrics = require("csvview.metrics")
 local CsvViewParser = require("csvview.parser")
 local config = require("csvview.config")
 local keymap = require("csvview.keymap")
+local query = require("csvview.query")
 local util = require("csvview.util")
 local width_mod = require("csvview.width")
 
@@ -42,6 +43,7 @@ end
 ---@param opts CsvView.Options|CsvView.InternalOptions
 local function reapply(bufnr, view, opts)
   local merged = vim.tbl_deep_extend("force", view.opts, opts) --[[@as CsvView.InternalOptions]]
+  config.validate_max_column_width(merged.view.max_column_width)
   if not vim.deep_equal(merged.parser, view.opts.parser) then
     config.validate_comments(merged.parser.comments)
     M.disable(bufnr)
@@ -313,6 +315,27 @@ function M.setup(opts)
         local view = views.get(args.buf)
         if view and vim.api.nvim_get_current_buf() == args.buf then
           view:setup_window(0)
+        end
+      end,
+    },
+    { -- Lift `max_column_width` for the column being edited, keeping every row aligned.
+      event = { "InsertEnter", "CursorMovedI", "InsertLeave", "BufLeave" },
+      callback = function(args)
+        local view = views.get(args.buf)
+        if not view or not view.opts.view.max_column_width then
+          return
+        end
+        local col ---@type integer?
+        if
+          (args.event == "InsertEnter" or args.event == "CursorMovedI") and vim.api.nvim_get_current_buf() == args.buf
+        then
+          local lnum, byte_col = unpack(vim.api.nvim_win_get_cursor(0))
+          -- A cursor just before a delimiter appends to the preceding field.
+          col = query.field_at(view.metrics, lnum, byte_col)
+        end
+        if view:set_expanded_column(col) then
+          sticky_header.redraw()
+          sticky_columns.redraw()
         end
       end,
     },

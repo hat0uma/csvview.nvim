@@ -4,6 +4,7 @@ local ffi = require("ffi")
 local width_mod = require("csvview.width")
 local EXTMARK_NS = api.nvim_create_namespace("csv_extmark")
 local BORDER_CHAR = "│"
+local TRUNCATION_MARKER = "…"
 local RENDERED_PAGE_SIZE = 256
 local RENDERED_PAGE = ffi.typeof("uint8_t[?]")
 local RENDERED, LEADING_PAD, COMMENT = 1, 2, 3
@@ -47,9 +48,80 @@ local AFTER_DELIMITER_OPTS = {
 ---@type vim.api.keyset.set_extmark
 local HEADER_OPTS = { strict = false, undo_restore = false, line_hl_group = "CsvViewHeaderLine" }
 ---@type vim.api.keyset.set_extmark
+local TRUNCATE_OPTS = {
+  strict = false,
+  undo_restore = false,
+  conceal = TRUNCATION_MARKER,
+  hl_group = "CsvViewTruncated", -- colors the marker; the concealed text is hidden
+}
+---@type vim.api.keyset.set_extmark
 local COMMENT_OPTS = { strict = false, undo_restore = false, hl_group = "CsvViewComment", hl_eol = true }
 
 local util = require("csvview.util")
+
+--- Display width a column is laid out with.
+---@param column integer? widest field in the column
+---@param retained integer? width kept while a multiline record is being edited
+---@param min_width integer
+---@param max_width integer|false|nil
+---@return integer
+local function effective_width(column, retained, min_width, max_width)
+  local width = math.max(column or 0, min_width, retained or 0)
+  if max_width and width > max_width then
+    width = max_width
+  end
+  return width
+end
+
+local strdisplaywidth = vim.fn.strdisplaywidth
+local str_utf_pos = vim.str_utf_pos
+-- Enough bytes for `keep` cells even when every cell is a 4-byte sequence plus combining marks.
+local TRUNCATE_WINDOW_BYTES_PER_CELL = 16
+
+--- Find where a field must be cut so that its first part fits in `keep` cells.
+---@param ptr ffi.cdata* const uint8_t* of the physical line
+---@param offset integer 0-based start of the field
+---@param end_col integer 0-based exclusive end of the field
+---@param keep integer cells to keep
+---@return integer cut 0-based byte column where the concealed part starts
+---@return integer kept display width of the kept part
+local function truncation_point(ptr, offset, end_col, keep)
+  if keep <= 0 then
+    return offset, 0
+  end
+  -- Printable ASCII is one cell per byte.
+  local ascii_end = math.min(end_col, offset + keep)
+  local i = offset
+  while i < ascii_end do
+    local byte = ptr[i]
+    if byte < 0x20 or byte >= 0x7F then
+      break
+    end
+    i = i + 1
+  end
+  if i == offset + keep then
+    return i, keep
+  end
+
+  local window_end = math.min(end_col, offset + (keep + 1) * TRUNCATE_WINDOW_BYTES_PER_CELL)
+  local text = ffi.string(ptr + offset, window_end - offset)
+  local starts = str_utf_pos(text)
+  local function prefix_end(k) -- exclusive 1-based end of the first `k` characters
+    return (starts[k + 1] or #text + 1) - 1
+  end
+  -- Largest number of characters whose prefix fits in `keep` cells.
+  local lo, hi = 0, #starts
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if strdisplaywidth(text:sub(1, prefix_end(mid))) <= keep then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  local cut = prefix_end(lo)
+  return offset + cut, strdisplaywidth(text:sub(1, cut))
+end
 
 --- Set local option for window
 ---@param winid integer
@@ -74,6 +146,7 @@ end
 --- @field private _delim_width integer?
 --- @field private _on_dispose function? called when view is disposed
 --- @field private _locked boolean
+--- @field private _expanded_col integer? column shown in full despite `max_column_width`
 local View = {}
 
 --- create new view
@@ -108,6 +181,9 @@ local function render_lines(self, top_lnum, bot_lnum, context)
   local retained_widths = self.metrics:retained_widths()
   local opts = self.opts.view
   local spacing, min_width = opts.spacing, opts.min_column_width
+  local max_width = opts.max_column_width or nil
+  local expanded_col = self._expanded_col
+  local marker_width = max_width and api.nvim_strwidth(TRUNCATION_MARKER) or 0
   local border = opts.display_mode == "border"
   local left, right, fixed_spacing = 0, 0, nil
   if type(spacing) == "table" then
@@ -120,7 +196,8 @@ local function render_lines(self, top_lnum, bot_lnum, context)
   local metrics = self.metrics
   local delim_len = metrics._store.delim_len
   local col_max = metrics._col_max
-  local bptr = metrics._parser.reader:buf_ptr()
+  local reader = metrics._parser.reader
+  local bptr = reader:buf_ptr()
   width_mod.sync_options()
   local buf = self.bufnr
   local set_extmark = api.nvim_buf_set_extmark
@@ -151,7 +228,17 @@ local function render_lines(self, top_lnum, bot_lnum, context)
               local next_offset = (i < limit and end_col + delim_len or nil) --[[@as integer?]]
               local col_terminated = col ~= unterminated_col
 
-              local alignment = (max(column or 0, min_width, retained or 0) - seg.display_width) --[[@as integer]]
+              local col_max_width = col ~= expanded_col and max_width or nil
+              local width = effective_width(column, retained, min_width, col_max_width)
+              local display_width = seg.display_width --[[@as integer]]
+              local cut ---@type integer?
+              if col_max_width and display_width > width then
+                local line_ptr = reader:line_ptr(lnum, bptr)
+                local kept
+                cut, kept = truncation_point(line_ptr, offset, end_col, width - marker_width)
+                display_width = kept + marker_width
+              end
+              local alignment = max(width - display_width, 0)
               local before = offset == 0 and 0 or left
               local after = right
               if seg.is_number ~= 0 then
@@ -195,6 +282,12 @@ local function render_lines(self, top_lnum, bot_lnum, context)
                   DELIMITER_OPTS.conceal = border and BORDER_CHAR or nil
                   set_extmark(buf, EXTMARK_NS, row, end_col, DELIMITER_OPTS)
                 end
+              end
+
+              if cut and cut < end_col then
+                TRUNCATE_OPTS.end_col = end_col
+                set_extmark(buf, EXTMARK_NS, row, cut, TRUNCATE_OPTS)
+                rendered = true
               end
 
               if has_hl or before > 0 or after > 0 or next_offset ~= nil then
@@ -320,6 +413,8 @@ function View:pinned_width(count)
     and cache.right == right
     and cache.mode == opts.display_mode
     and cache.min_width == opts.min_column_width
+    and cache.max_width == opts.max_column_width
+    and cache.expanded_col == self._expanded_col
     and cache.delim_width == delimiter_width
     and cache.retained == retained_widths
   then
@@ -333,7 +428,7 @@ function View:pinned_width(count)
       return nil -- not computed yet, or fewer columns than requested
     end
 
-    local column_width = math.max(column or 0, retained or 0, opts.min_column_width) --[[@as integer]]
+    local column_width = effective_width(column, retained, opts.min_column_width, self:_max_width(column_index))
     width = width + column_width + (column_index == 1 and 0 or left) + right + delimiter_width
   end
   if not metrics:is_dirty() then
@@ -344,6 +439,8 @@ function View:pinned_width(count)
       right = right,
       mode = opts.display_mode,
       min_width = opts.min_column_width,
+      max_width = opts.max_column_width,
+      expanded_col = self._expanded_col,
       delim_width = delimiter_width,
       retained = retained_widths,
       width = width,
@@ -355,13 +452,56 @@ end
 --- Setup window options
 --- @param winid integer
 function View:setup_window(winid)
-  -- Conceal delimiter-char if display_mode is border
-  if self.opts.view.display_mode == "border" then
+  -- Conceal delimiter-char if display_mode is border, and truncated fields.
+  if self.opts.view.display_mode == "border" or self.opts.view.max_column_width then
     set_local(winid, "concealcursor", "nvic")
     set_local(winid, "conceallevel", 2)
   end
 
   set_local(winid, "wrap", false)
+end
+
+--- Width limit of column `col`, or nil when its fields are shown in full.
+---@param col integer
+---@return integer?
+function View:_max_width(col)
+  if col == self._expanded_col then
+    return nil
+  end
+  return self.opts.view.max_column_width or nil
+end
+
+--- Whether `max_column_width` narrows column `col`.
+---@param col integer?
+---@return boolean
+function View:_is_capped(col)
+  local max_width = self.opts.view.max_column_width
+  if not col or not max_width then
+    return false
+  end
+  local retained_widths = self.metrics:retained_widths()
+  local retained = retained_widths and retained_widths[col]
+  return effective_width(self.metrics:column_width(col), retained, self.opts.view.min_column_width, nil) > max_width
+end
+
+--- Show every field of column `col` in full, or apply `max_column_width` to every column again with nil.
+--- The whole column is widened so that all rows stay aligned.
+---@param col integer?
+---@return boolean relayout true when the layout changed
+function View:set_expanded_column(col)
+  if not self.opts.view.max_column_width then
+    col = nil
+  end
+  local old = self._expanded_col
+  if col == old then
+    return false
+  end
+  self._expanded_col = col
+  if not self:_is_capped(old) and not self:_is_capped(col) then
+    return false
+  end
+  self:clear()
+  return true
 end
 
 --- Lock view rendering
@@ -637,11 +777,7 @@ function View:_calculate_padding_for_multiline(nf, skipped, min_width, left, rig
     local width = self.metrics:column_width(i)
     local retained = retained_widths and retained_widths[i]
     if width or retained then
-      padding = padding
-        + (
-          math.max(width or 0, min_width, retained or 0) --[[@as integer]]
-        )
-        + right
+      padding = padding + effective_width(width, retained, min_width, self:_max_width(i)) + right
     end
   end
   -- A continuation with fields follows every skipped column's delimiter.
