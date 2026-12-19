@@ -14,6 +14,7 @@ A comfortable CSV/TSV editing plugin for Neovim.
 - Sticky Headers
 - Auto-Detection of Delimiters and Headers
 - Text Objects & Motions
+- Column Width Limit with Field Preview
 - Two Display Modes:
   - `highlight`: Highlights delimiters.
   - `border`: Uses a vertical border (`│`) as delimiters.
@@ -189,6 +190,17 @@ end)
     --- @type integer
     min_column_width = 5,
 
+    --- maximum width of a column
+    --- Fields wider than this are truncated and end with `…`.
+    --- In Insert mode the limit is lifted for the column being edited.
+    --- Use the `preview_field` action to see the whole field in a floating window.
+    --- set `false` to disable truncation
+    --- You can also specify it on the command line.
+    --- e.g:
+    --- :CsvViewEnable max_column_width=30
+    --- @type integer|false
+    max_column_width = false,
+
     --- spacing between columns.
     --- A number keeps the legacy behavior of adding that many spaces after each column.
     --- A table can add virtual spaces around delimiters:
@@ -280,6 +292,9 @@ end)
   ---   jump_next_row = { "<Enter>", mode = { "n", "v" } },
   ---   jump_prev_row = { "<S-Enter>", mode = { "n", "v" } },
   ---
+  ---   -- Show the whole field under the cursor in a floating window.
+  ---   preview_field = { "K", mode = "n" },
+  ---
   ---   -- Custom key mapping example:
   ---   { "<leader>h", function() print("hello") end, mode = "n" },
   --- }
@@ -339,6 +354,7 @@ The plugin uses the following highlight groups for customizing colors and appear
 | `CsvViewComment`                 | links to `Comment`         | Comment line highlighting        |
 | `CsvViewStickyHeaderSeparator`   | links to `CsvViewDelimiter`| Sticky header separator          |
 | `CsvViewStickyColumnsSeparator`  | links to `CsvViewDelimiter`| Sticky columns separator         |
+| `CsvViewTruncated`               | links to `NonText`         | `…` marker of truncated fields   |
 | `CsvViewHeaderLine`              | -                          | Header line highlighting         |
 | `CsvViewCol0` to `CsvViewCol8`   | links to `csvCol0`-`csvCol8`| Column-based highlighting       |
 | `CsvViewInfoTitle`               | links to `Title`           | Info window title                |

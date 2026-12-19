@@ -67,6 +67,38 @@ Customize the appearance of your table columns:
 }
 ```
 
+### Truncating Wide Columns
+
+Cap the width of every column so that a few long fields do not push the rest of the table off screen.
+Fields wider than `max_column_width` are cut and end with `…` (highlighted with `CsvViewTruncated`).
+Only the display changes; the buffer text is untouched.
+
+```lua
+{
+  view = {
+    max_column_width = 30, -- `false` (default) disables truncation
+  },
+  keymaps = {
+    -- Show the whole field under the cursor in a floating window.
+    -- Press it again to move into the preview, and `q` to close it.
+    preview_field = { "K", mode = "n" },
+  },
+}
+```
+
+- **Insert mode**: the limit is lifted for the column being edited, so its fields are shown in full
+  and all rows stay aligned. Moving to another column or leaving Insert mode truncates it again.
+
+- **Preview**: the `preview_field` action shows the raw text of the field under the cursor
+  (quotes and multi-line text as written in the file), titled with the header name.
+
+The width can also be set from the command line:
+
+```vim
+:CsvViewEnable max_column_width=30
+:CsvViewEnable max_column_width=none
+```
+
 ## Delimiter Configuration & Auto-Detection
 
 csvview.nvim provides intelligent delimiter detection and flexible configuration options.
